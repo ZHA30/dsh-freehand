@@ -1,17 +1,27 @@
 export const name = 'freehand-overflow'
 export const inject = ['compaction']
 
-export function apply(ctx) {
-  const attempted = new WeakMap()
+const DEFAULT_MAX_RETRIES = 2
+
+export function apply(ctx, config = {}) {
+  const maxRetries = Number.isSafeInteger(config.maxRetries) && config.maxRetries >= 0
+    ? config.maxRetries
+    : DEFAULT_MAX_RETRIES
+  const attempts = new WeakMap()
+
   ctx.on('session/event', (session, event) => {
-    if (event.type === 'turn/start' || event.type === 'assistant/message') attempted.delete(session)
+    if (event.type === 'turn/start' || event.type === 'assistant/message') attempts.delete(session)
+  })
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (status === 'idle') attempts.delete(agent.session)
   })
   ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
     if (failure.code !== 'CONTEXT_WINDOW_EXCEEDED' || signal.aborted) return next()
 
     const { session } = agent
-    if (attempted.has(session)) return next()
-    attempted.set(session, true)
+    const count = attempts.get(session) ?? 0
+    if (count >= maxRetries) return next()
+    attempts.set(session, count + 1)
     const generation = session.surface.replaceGeneration
 
     try {

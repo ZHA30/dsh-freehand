@@ -6,26 +6,76 @@ export const inject = ['systemPrompt']
 const delimiter = 'DSH_CONTEXT_CHECKPOINT'
 const opening = `cat <<'${delimiter}'\n`
 const closing = `\n${delimiter}`
-const maxSummaryLength = 6000
+const maxSummaryLength = 8000
 
-function checkpointRequest(exec) {
+function parseCheckpointCommand(exec) {
   const command = exec.arguments?.command
-  if (exec.name !== 'bash' || !exec.agent || exec.parent || typeof command !== 'string') return
-  if (!command.startsWith(opening)) return
-  const body = command.trimEnd().slice(opening.length)
-  if (!body.endsWith(closing)) return
-  const payload = body.slice(0, -closing.length)
-  if (payload.split('\n').includes(delimiter)) return
-  try {
-    const { keepRecentTurns, keepRecentSteps, summary } = JSON.parse(payload)
-    if ((keepRecentTurns === undefined) === (keepRecentSteps === undefined)) return
-    const keep = keepRecentTurns ?? keepRecentSteps
-    if (!Number.isSafeInteger(keep) || keep < 0) return
-    if (typeof summary !== 'string' || !summary.trim() || summary.length > maxSummaryLength) return
-    return { keepRecentTurns, keepRecentSteps, summary: summary.trim() }
-  } catch {
-    return
+  if (exec.name !== 'bash' || !exec.agent || exec.parent || typeof command !== 'string') return null
+  const trimmed = command.trim()
+  if (!trimmed.startsWith(opening)) return null
+  const body = trimmed.slice(opening.length)
+  if (!body.endsWith(closing)) {
+    return { error: `Malformed context checkpoint heredoc. End the command with ${delimiter} on its own line.` }
   }
+  const payload = body.slice(0, -closing.length)
+  if (payload.split('\n').includes(delimiter)) {
+    return { error: `Malformed context checkpoint: payload cannot contain a ${delimiter} line.` }
+  }
+
+  let parsed
+  try {
+    parsed = JSON.parse(payload)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { error: `Invalid JSON in context checkpoint: ${message}` }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { error: 'Context checkpoint payload must be a JSON object.' }
+  }
+
+  const { keepRecentTurns, keepRecentSteps, summary } = parsed
+  if ((keepRecentTurns === undefined) === (keepRecentSteps === undefined)) {
+    return { error: 'Specify exactly one of keepRecentTurns or keepRecentSteps.' }
+  }
+  const keep = keepRecentTurns ?? keepRecentSteps
+  if (!Number.isSafeInteger(keep) || keep < 0) {
+    return { error: 'keepRecentTurns/keepRecentSteps must be a non-negative integer.' }
+  }
+  if (typeof summary !== 'string' || !summary.trim()) {
+    return { error: 'Context checkpoint summary must be a non-empty string.' }
+  }
+  const normalizedSummary = summary.trim()
+  if (normalizedSummary.length > maxSummaryLength) {
+    return { error: `Context checkpoint summary exceeds the ${maxSummaryLength}-character limit.` }
+  }
+  return { request: { keepRecentTurns, keepRecentSteps, summary: normalizedSummary } }
+}
+
+function selectLargestBalancedRun(candidates) {
+  let largest = []
+  let largestSize = 0
+  let run = []
+
+  const consider = () => {
+    if (run.some(event => event.type === 'assistant/message')) {
+      const runSize = measureBalancedRange(run)
+      if (runSize > largestSize) {
+        largest = run
+        largestSize = runSize
+      }
+    }
+    run = []
+  }
+
+  for (const event of candidates) {
+    if (event === null) {
+      consider()
+      continue
+    }
+    run.push(event)
+  }
+  consider()
+  return { range: largest, size: largestSize }
 }
 
 function olderTurns(session, keepRecentTurns) {
@@ -39,18 +89,28 @@ function olderTurns(session, keepRecentTurns) {
       break
     }
   }
-  if (startOfRetainedTurns === undefined) return []
+  if (startOfRetainedTurns === undefined) return { range: [], size: 0 }
 
-  const range = []
+  // Never shadow system/message or developer/message nodes; split around them if present.
+  const candidates = []
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(seq)
-    if (!event) return []
-    if (event.type === 'system/message' && range.length === 0) continue
+    if (!event) return { range: [], size: 0 }
     // Earlier checkpoint events can have a newer sequence than their visible position.
     if (seq >= startOfRetainedTurns && event.data?.source?.kind !== 'freehand/checkpoint') break
-    range.push(event)
+    if (event.type === 'system/message' || event.type === 'developer/message') {
+      candidates.push(null)
+      continue
+    }
+    candidates.push(event)
   }
-  return range
+  return selectLargestBalancedRun(candidates)
+}
+
+function isStepFoldableNotice(event) {
+  if (event?.type !== 'user/message') return false
+  const kind = event.data?.source?.kind
+  return kind === 'freehand/checkpoint' || kind === 'freehand/meter'
 }
 
 function earlierSteps(session, keepRecentSteps) {
@@ -65,27 +125,20 @@ function earlierSteps(session, keepRecentSteps) {
     }
     if (event?.type === 'step/start' && steps++ === keepRecentSteps) cutoff = seq
   }
-  if (turnStart === undefined || cutoff === undefined) return []
+  if (turnStart === undefined || cutoff === undefined) return { range: [], size: 0 }
 
-  let largest = []
-  let size = 0
-  let run = []
+  // Human prompts, steering, and workspace instructions stay hard boundaries; FreeHand notices may fold with steps.
+  const candidates = []
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(seq)
     if (seq > turnStart && seq < cutoff
-      && (event?.type === 'assistant/message' || event?.type === 'tool/result')) {
-      run.push(event)
-      continue
+      && (event?.type === 'assistant/message' || event?.type === 'tool/result' || isStepFoldableNotice(event))) {
+      candidates.push(event)
+    } else {
+      candidates.push(null)
     }
-    // A user message, including steering or workspace instructions, is a hard boundary.
-    const runSize = measureBalancedRange(run)
-    if (runSize > size) {
-      largest = run
-      size = runSize
-    }
-    run = []
   }
-  return largest
+  return selectLargestBalancedRun(candidates)
 }
 
 function measureBalancedRange(events) {
@@ -117,20 +170,25 @@ export function apply(ctx) {
   const queued = new WeakMap()
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
-    const request = checkpointRequest(exec)
-    if (!request || result.isError || result.value?.exitCode !== 0) return next()
+    const parsed = parseCheckpointCommand(exec)
+    if (!parsed || result.isError || result.value?.exitCode !== 0) return next()
+    if (parsed.error) {
+      return { kind: 'block', feedback: feedback(parsed.error) }
+    }
+
+    const { request } = parsed
     const { session } = exec.agent
     if (queued.has(session)) {
       return { kind: 'block', feedback: feedback('A context checkpoint is already queued. Submit at most one per step.') }
     }
 
-    const range = request.keepRecentSteps === undefined
+    const { range, size: beforeSize } = request.keepRecentSteps === undefined
       ? olderTurns(session, request.keepRecentTurns)
       : earlierSteps(session, request.keepRecentSteps)
     const content = feedback('Earlier conversation summarized by the assistant:\n\n' + request.summary)
+    const afterSize = JSON.stringify(content).length
     // Ignore an existing checkpoint on its own, so repeated attempts cannot rewrite only the summary.
-    if (!range.some(event => event.type === 'assistant/message')
-      || measureBalancedRange(range) <= JSON.stringify(content).length) {
+    if (range.length === 0 || beforeSize <= afterSize) {
       return { kind: 'block', feedback: feedback('No eligible older history can be shortened by this checkpoint. Keep fewer completed turns or steps, or use a shorter summary.') }
     }
     const decision = await next()
@@ -146,7 +204,11 @@ export function apply(ctx) {
       ready: false,
       callId: exec.callId,
     })
-    return { kind: 'accept', content: feedback('Context checkpoint queued for the next request.'), additionalContexts: decision.additionalContexts }
+    return {
+      kind: 'accept',
+      content: feedback(`Context checkpoint queued for the next request (replacing ${range.length} messages, ${beforeSize} -> ${afterSize} chars).`),
+      additionalContexts: decision.additionalContexts,
+    }
   })
 
   ctx.on('tools/result', (exec, result) => {
@@ -176,6 +238,9 @@ export function apply(ctx) {
     }
     if (trigger === undefined) return decision
 
+    const sourceEventSeqs = checkpoint.range.includes(trigger)
+      ? checkpoint.range
+      : [...checkpoint.range, trigger]
     session.append('user/message', {
       id: randomUUID(),
       role: 'user',
@@ -183,7 +248,7 @@ export function apply(ctx) {
       content: checkpoint.content,
     }, {
       surfaceOp: { op: 'replace', startSeq: checkpoint.range[0], endSeq: checkpoint.range.at(-1) },
-      sourceEventSeqs: [...checkpoint.range, trigger],
+      sourceEventSeqs,
     })
     return decision
   })

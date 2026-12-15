@@ -13,10 +13,10 @@ Shell-first FreeHand agent preset bundle for DeepSeek Harness.
 FreeHand combines a minimal runtime prompt and a single `bash` tool with native DeepSeek Harness services for skills, usage meters, context checkpoints, image viewing, and compaction.
 
 - **Single-tool execution**: Restricts the model tool surface to per-call `bash` with configurable timeouts while keeping DeepSeek Harness permission controls intact.
-- **Workspace context and meter**: Injects DSH `AGENTS.md` instructions and model-invocable skill paths on session start, and appends a lightweight usage meter on new user turns or when context pressure crosses 75% or 90%.
-- **Model-managed checkpoints**: Lets the model replace older completed turns or earlier contiguous steps in the active turn with a compact summary via a structured Bash heredoc while preserving the underlying session log.
-- **Bash image viewing**: Admits small local PNG, JPEG, WebP, and GIF files read through the marked `base64` command as native DeepSeek Harness image attachments.
-- **Manual and overflow compaction**: Disables fixed-threshold auto-compaction while providing idle-time `/compact` and automatic overflow recovery on `CONTEXT_WINDOW_EXCEEDED`.
+- **Workspace context and meter**: Injects DSH `AGENTS.md` instructions and model-invocable skill paths on session start, and posts collapsible usage meter notices on new user turns, after context edits, or when context occupancy crosses 75% or 90%.
+- **Model-managed checkpoints**: Lets the model replace older completed turns or earlier contiguous steps in the active turn with a compact summary via a structured Bash heredoc while preserving system messages, user boundaries, and the underlying session log.
+- **Bash image viewing**: Validates PNG, JPEG, WebP, and GIF magic bytes from the marked `base64` command and admits small local images as native DeepSeek Harness attachments.
+- **Manual and overflow compaction**: Disables fixed-threshold auto-compaction while providing idle-time `/compact` plus model-free pruning and bounded retry recovery on `CONTEXT_WINDOW_EXCEEDED`.
 
 ## References
 

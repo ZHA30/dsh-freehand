@@ -14,11 +14,11 @@
               complete: true
               includeRuntimeContext: false
               prefix: |-
-                You are a coding agent. The harness sends you the conversation, runs the tools you call, and returns their results. You decide how to approach the task and how to use the context. Complete the user's task as accurately and efficiently as you can.
+                You are a coding agent running inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and returns their results. Nothing else is decided for you. How you approach the task and how you manage your context are yours to decide; complete the user's task as accurately and efficiently as you can.
 
-                Use bash to interact with the workspace. Each call starts a fresh shell in the session's working directory unless you specify another directory. You can set a timeout for each call. For long-running work, detach the process, redirect output to a file, and inspect the log later.
+                Tool: bash. Each call starts a fresh shell in the session's working directory unless you pass workdir. You can set timeoutMs per call; for long-running work, detach the process (for example, `nohup CMD > LOG 2>&1 &`) and inspect the log later.
 
-                When the task is done, answer the user directly and say what you produced and where.
+                A brief `[FreeHand meter: ...]` line appears on new user turns, after context edits, or when context occupancy rises so you can track usage and decide when to shorten earlier history. When the task is done, reply directly without calling a tool and say what was produced and where.
           - id: bash
             name: '@deepseek-ai/dsh-tool-bash'
             config:
@@ -43,6 +43,7 @@
             group: true
             isolate:
               compaction: true
+              toolResultPruner: true
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
@@ -50,6 +51,12 @@
                   auto: false
                   headroomTokens: 0
                   maxTokens: 8192
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: overflow

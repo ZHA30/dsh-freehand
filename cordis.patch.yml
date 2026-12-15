@@ -18,7 +18,7 @@
 
                 Tool: bash. Each call starts a fresh shell in the session's working directory unless you pass workdir. You can set timeoutMs per call; for long-running work, detach the process (for example, `nohup CMD > LOG 2>&1 &`) and inspect the log later.
 
-                A brief `[FreeHand meter: ...]` line appears on new user turns, after context edits, or when context occupancy rises so you can track usage and decide when to shorten earlier history. When the task is done, reply directly without calling a tool and say what was produced and where.
+                When the task is done, reply directly without calling a tool and say what was produced and where.
           - id: bash
             name: '@deepseek-ai/dsh-tool-bash'
             config:

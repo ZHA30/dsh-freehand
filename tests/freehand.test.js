@@ -174,9 +174,8 @@ test('tools plugin restricts to bash on creation or preset switch and releases o
   assert.equal(lifted, 2)
 })
 
-test('workspace plugin emits notice meters on user turns, pressure crossings, and post-edit shrinkage without waking empty turns', async () => {
-  let pressure = { pressureTokens: 1000, contextWindow: 10000 }
-  let measuredTokens = 1000
+test('workspace plugin discovers model-invocable skills on creation and lazily on assemble after preset switch', async () => {
+  let snapshotCalls = 0
   const ctx = createMockContext({
     workingDirectory: {
       async ensure() {
@@ -185,6 +184,7 @@ test('workspace plugin emits notice meters on user turns, pressure crossings, an
     },
     skills: {
       async snapshot() {
+        snapshotCalls++
         return {
           skills: [
             { name: 'alpha', description: 'Alpha   helper', path: '/skills/alpha/SKILL.md', invocation: { modelInvocable: true } },
@@ -194,154 +194,32 @@ test('workspace plugin emits notice meters on user turns, pressure crossings, an
         }
       },
     },
-    tokenMeter: {
-      contextPressure() {
-        return pressure
-      },
-      measure() {
-        return { totalTokens: measuredTokens }
-      },
-    },
   })
 
   workspacePlugin.apply(ctx)
-
-  const session = createFakeSession([
-    { type: 'turn/start', time: 1000, data: { turn: 1 } },
-    { type: 'step/start', time: 1000, data: {} },
-    { type: 'assistant/message', time: 1500, data: { usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 50, cacheWriteTokens: 10 } } },
-    { type: 'step/end', time: 2500, data: {} },
-  ])
-  const agent = { session }
   const signal = new AbortController().signal
 
-  await ctx.emit('agent/created', { agent, signal })
+  // Direct creation via agent/created
+  const session1 = createFakeSession()
+  await ctx.emit('agent/created', { agent: { session: session1 }, signal })
   assert.equal(ctx.contexts.length, 1)
   assert.equal(ctx.contexts[0].name, 'freehand:skills')
-  const skillsText = ctx.contexts[0].text({ session })
-  assert.match(skillsText, /alpha: Alpha helper \("\/skills\/alpha\/SKILL\.md"\)/)
-  assert.doesNotMatch(skillsText, /hidden|nopath/)
+  const skillsText1 = ctx.contexts[0].text({ session: session1 })
+  assert.match(skillsText1, /alpha: Alpha helper \("\/skills\/alpha\/SKILL\.md"\)/)
+  assert.doesNotMatch(skillsText1, /hidden|nopath/)
+  assert.equal(snapshotCalls, 1)
 
-  // Empty first step must never receive a meter injection
-  pressure = { pressureTokens: 8500, contextWindow: 10000 }
-  const emptyFirstStep = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, step: 1, signal },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  assert.equal(emptyFirstStep.messages.length, 0)
-
-  // New user turn at step 1 emits structured notice meter
-  pressure = { pressureTokens: 1000, contextWindow: 10000 }
-  const userTurnDecision = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, step: 1, signal },
-    async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }),
-  )
-  assert.equal(userTurnDecision.messages.length, 2)
-  assert.equal(userTurnDecision.messages[1].source.kind, 'freehand/meter')
-  assert.equal(userTurnDecision.messages[1].source.form, 'notice')
-  assert.equal(typeof userTurnDecision.messages[1].source.summary, 'string')
-  assert.match(
-    userTurnDecision.messages[1].content[0].text,
-    /turn 1 · 1 model calls · 160 input tokens \(50 cached\) · 20 output tokens · context 1000 \/ 10000 \(10%\) tokens · last step 1\.5 s/,
-  )
-  await ctx.emit('session/event', session, { type: 'user/message', data: userTurnDecision.messages[1] })
-
-  // Follow-up tool step below 75% does not inject meter
-  const midStepDecision = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, step: 2, signal },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  assert.equal(midStepDecision.messages.length, 0)
-
-  // Crossing 75% emits level 1 meter
-  pressure = { pressureTokens: 8000, contextWindow: 10000 }
-  const highPressureDecision = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, step: 3, signal },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  assert.equal(highPressureDecision.messages.length, 1)
-  assert.equal(highPressureDecision.messages[0].source.pressureLevel, 1)
-  await ctx.emit('session/event', session, { type: 'user/message', data: highPressureDecision.messages[0] })
-
-  // Still at level 1 -> no duplicate meter
-  const stillHighDecision = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, step: 4, signal },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  assert.equal(stillHighDecision.messages.length, 0)
-
-  // After a checkpoint replaces surface nodes, measure() drives immediate updated meter
-  session.surface.replaceGeneration++
-  measuredTokens = 2500
-  const postCheckpointDecision = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, step: 5, signal },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  assert.equal(postCheckpointDecision.messages.length, 1)
-  assert.equal(postCheckpointDecision.messages[0].source.pressureLevel, 0)
-  assert.match(postCheckpointDecision.messages[0].source.summary, /after context edit/)
-  assert.match(postCheckpointDecision.messages[0].content[0].text, /context ~2500 \/ 10000 \(25%\) tokens/)
-  await ctx.emit('session/event', session, { type: 'user/message', data: postCheckpointDecision.messages[0] })
-
-  // Next step with no further replacement or pressure jump stays silent
-  const quietAgain = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, step: 6, signal },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  assert.equal(quietAgain.messages.length, 0)
-})
-
-test('workspace plugin lazily discovers skills on assemble and initializes meter after preset switch', async () => {
-  const ctx = createMockContext({
-    workingDirectory: {
-      async ensure() {
-        return '/tmp/workspace'
-      },
-    },
-    skills: {
-      async snapshot() {
-        return {
-          skills: [
-            { name: 'beta', description: 'Beta skill', path: '/skills/beta/SKILL.md', invocation: { modelInvocable: true } },
-          ],
-        }
-      },
-    },
-    tokenMeter: {
-      contextPressure() {
-        return { pressureTokens: 2000, contextWindow: 10000 }
-      },
-    },
-  })
-  workspacePlugin.apply(ctx)
-
-  // Session switched into FreeHand without firing agent/created
-  const session = createFakeSession([
-    { type: 'turn/start', time: 1000, data: { turn: 1 } },
-    { type: 'assistant/message', time: 1200, data: { usage: { inputTokens: 200, outputTokens: 30 } } },
-  ])
-  const agent = { session }
-  const signal = new AbortController().signal
-
+  // Session switched into FreeHand without agent/created discovers lazily on assemble and caches result
+  const session2 = createFakeSession()
   const assembly = { contexts: [{ name: 'freehand:skills', text: '', interpolate: false }] }
-  await ctx.dispatch('system-prompt/assemble', assembly, { agent, session, signal }, async () => assembly)
-  assert.match(assembly.contexts[0].text, /beta: Beta skill \("\/skills\/beta\/SKILL\.md"\)/)
-  assert.match(ctx.contexts[0].text({ session }), /beta: Beta skill/)
+  await ctx.dispatch('system-prompt/assemble', assembly, { agent: { session: session2 }, session: session2, signal }, async () => assembly)
+  assert.match(assembly.contexts[0].text, /alpha: Alpha helper \("\/skills\/alpha\/SKILL\.md"\)/)
+  assert.match(ctx.contexts[0].text({ session: session2 }), /alpha: Alpha helper/)
+  assert.equal(snapshotCalls, 2)
 
-  const preStep = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, step: 1, signal },
-    async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }),
-  )
-  assert.equal(preStep.messages.length, 2)
-  assert.equal(preStep.messages[1].source.kind, 'freehand/meter')
+  // Subsequent assemble reuses cached skill catalog without re-scanning
+  await ctx.dispatch('system-prompt/assemble', assembly, { agent: { session: session2 }, session: session2, signal }, async () => assembly)
+  assert.equal(snapshotCalls, 2)
 })
 
 test('workspace plugin handles skill discovery failure gracefully', async () => {
@@ -354,11 +232,6 @@ test('workspace plugin handles skill discovery failure gracefully', async () => 
     skills: {
       async snapshot() {
         return { skills: [] }
-      },
-    },
-    tokenMeter: {
-      contextPressure() {
-        return {}
       },
     },
   })
@@ -473,7 +346,7 @@ test('checkpoint plugin replaces older turns without shadowing mid-session syste
   assert.ok(session.surface.nodes.includes(3))
 })
 
-test('checkpoint plugin folds FreeHand notices across earlier steps while keeping human steering as a hard boundary', async () => {
+test('checkpoint plugin rolls up prior checkpoints across earlier steps while keeping human steering as a hard boundary', async () => {
   const ctx = createMockContext()
   checkpointPlugin.apply(ctx)
 
@@ -484,7 +357,7 @@ test('checkpoint plugin folds FreeHand notices across earlier steps while keepin
     { type: 'step/start', data: {} },
     { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 's1', name: 'bash', arguments: {} }] } } },
     { type: 'tool/result', data: { message: { role: 'tool', toolCallId: 's1', content: [{ type: 'text', text: longOutput }] } } },
-    { type: 'user/message', data: { role: 'user', source: { kind: 'freehand/meter', form: 'notice', summary: 'meter' }, content: [{ type: 'text', text: '[FreeHand meter: ...]' }] } },
+    { type: 'user/message', data: { role: 'user', source: { kind: 'freehand/checkpoint', form: 'notice', summary: 'Assistant shortened earlier context' }, content: [{ type: 'text', text: 'Earlier summary' }] } },
     { type: 'step/start', data: {} },
     { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 's2', name: 'bash', arguments: {} }] } } },
     { type: 'tool/result', data: { message: { role: 'tool', toolCallId: 's2', content: [{ type: 'text', text: longOutput }] } } },
@@ -518,7 +391,7 @@ test('checkpoint plugin folds FreeHand notices across earlier steps while keepin
   await ctx.dispatch('agent/pre-step', { agent, signal }, async () => ({ kind: 'enter', messages: [] }))
 
   assert.equal(session.appended.length, 1)
-  // Seqs 3..8 (step 1 + meter notice + step 2) fold together; steering message at seq 9 remains intact
+  // Seqs 3..8 (step 1 + prior checkpoint + step 2) roll up together; steering message at seq 9 remains intact
   assert.deepEqual(session.appended[0].meta.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 8 })
   assert.ok(session.surface.nodes.includes(9))
 })

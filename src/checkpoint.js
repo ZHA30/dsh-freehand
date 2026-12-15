@@ -107,10 +107,8 @@ function olderTurns(session, keepRecentTurns) {
   return selectLargestBalancedRun(candidates)
 }
 
-function isStepFoldableNotice(event) {
-  if (event?.type !== 'user/message') return false
-  const kind = event.data?.source?.kind
-  return kind === 'freehand/checkpoint' || kind === 'freehand/meter'
+function isStepFoldableCheckpoint(event) {
+  return event?.type === 'user/message' && event.data?.source?.kind === 'freehand/checkpoint'
 }
 
 function earlierSteps(session, keepRecentSteps) {
@@ -127,12 +125,12 @@ function earlierSteps(session, keepRecentSteps) {
   }
   if (turnStart === undefined || cutoff === undefined) return { range: [], size: 0 }
 
-  // Human prompts, steering, and workspace instructions stay hard boundaries; FreeHand notices may fold with steps.
+  // Human prompts, steering, and workspace instructions stay hard boundaries; earlier checkpoints may roll up with steps.
   const candidates = []
   for (const seq of session.surface.nodes) {
     const event = session.eventAt(seq)
     if (seq > turnStart && seq < cutoff
-      && (event?.type === 'assistant/message' || event?.type === 'tool/result' || isStepFoldableNotice(event))) {
+      && (event?.type === 'assistant/message' || event?.type === 'tool/result' || isStepFoldableCheckpoint(event))) {
       candidates.push(event)
     } else {
       candidates.push(null)

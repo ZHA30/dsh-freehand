@@ -1,4 +1,7 @@
 - insert:
+    - id: freehand-lifecycle
+      name: dsh-freehand/lifecycle
+      disabled: !!js process.platform === 'win32'
     - id: preset-freehand
       name: '@deepseek-ai/dsh-agent-preset'
       disabled: !!js process.platform === 'win32'

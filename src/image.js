@@ -1,8 +1,11 @@
+import { readFile, stat } from 'node:fs/promises'
+
 export const name = 'freehand-image'
 export const inject = ['attachments', 'systemPrompt']
 
 const commandPattern = /^base64\s*<\s*(?:'[^'\r\n]+'|"[^"\r\n]+")\s+#\s*DSH_VIEW_IMAGE\s+(image\/(?:png|jpeg|webp|gif))$/
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/
+const DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
 function block(text) {
   return { kind: 'block', feedback: [{ type: 'text', text }] }
@@ -31,6 +34,27 @@ function detectImageMime(base64Data) {
   return null
 }
 
+async function readBase64Output(stdout, maxImageBytes) {
+  if (!stdout.truncated) {
+    return { ok: true, data: stdout.text.replace(/\s+/g, '') }
+  }
+  if (!stdout.spillPath) {
+    return { ok: false, reason: 'The image exceeded the Bash output limit. Make a smaller copy and try again.' }
+  }
+  const maxBase64Bytes = Math.ceil(maxImageBytes * 4 / 3) + Math.ceil(maxImageBytes / 40) + 1024
+  try {
+    const info = await stat(stdout.spillPath)
+    if (info.size > maxBase64Bytes) {
+      return { ok: false, reason: 'The image is too large to attach. Resize or compress it and try again.' }
+    }
+    const raw = await readFile(stdout.spillPath, 'utf8')
+    return { ok: true, data: raw.replace(/\s+/g, '') }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { ok: false, reason: `Could not read full image output from Bash spill file: ${message}` }
+  }
+}
+
 export function apply(ctx) {
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const command = exec.arguments?.command
@@ -40,10 +64,11 @@ export function apply(ctx) {
     const declaredMediaType = commandPattern.exec(command.trim())?.[1]
     if (!declaredMediaType || result.value?.kind !== 'foreground' || result.value.exitCode !== 0) return next()
 
-    if (result.value.stdout.truncated) {
-      return block('The image exceeded the Bash output limit. Make a smaller copy and try again.')
-    }
-    const data = result.value.stdout.text.replace(/\s+/g, '')
+    const maxImageBytes = ctx.attachments.imageLimits?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES
+    const output = await readBase64Output(result.value.stdout, maxImageBytes)
+    if (!output.ok) return block(output.reason)
+
+    const { data } = output
     if (!data) return block('Bash returned no image data.')
 
     const detectedMediaType = detectImageMime(data)
@@ -69,6 +94,6 @@ export function apply(ctx) {
     order: 3060,
     required: true,
     interpolate: false,
-    text: "For a model that supports images, view a small local image with Bash using exactly: base64 < 'path/to/image.png' # DSH_VIEW_IMAGE image/png\nUse the actual media type (image/png, image/jpeg, image/webp, or image/gif). DSH returns the image as an attachment. If the command output is too large, use a thumbnail.",
+    text: "For a model that supports images, view a local image with Bash using: base64 < 'path/to/image.png' # DSH_VIEW_IMAGE image/png\nUse the actual media type (image/png, image/jpeg, image/webp, or image/gif). DSH validates the image and returns it as an attachment.",
   })
 }

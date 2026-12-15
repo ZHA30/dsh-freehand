@@ -16,6 +16,7 @@
     "node": ">=24.9.0"
   },
   "exports": {
+    "./lifecycle": "./src/lifecycle.js",
     "./tools": "./src/tools.js",
     "./workspace": "./src/workspace.js",
     "./overflow": "./src/overflow.js",
@@ -35,7 +36,7 @@
     }
   },
   "scripts": {
-    "check": "node --check src/tools.js && node --check src/workspace.js && node --check src/overflow.js && node --check src/checkpoint.js && node --check src/image.js && node --check tests/freehand.test.js",
+    "check": "node --check src/lifecycle.js && node --check src/tools.js && node --check src/workspace.js && node --check src/overflow.js && node --check src/checkpoint.js && node --check src/image.js && node --check tests/freehand.test.js",
     "test": "node --test tests/*.test.js"
   }
 }

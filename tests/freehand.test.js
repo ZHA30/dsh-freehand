@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
+import * as lifecyclePlugin from '../src/lifecycle.js'
 import * as toolsPlugin from '../src/tools.js'
 import * as workspacePlugin from '../src/workspace.js'
 import * as checkpointPlugin from '../src/checkpoint.js'
@@ -114,7 +116,8 @@ test('manifest exports match cordis.patch.yml plugin entries', async () => {
   const pkg = JSON.parse(readFileSync(resolve(rootDir, 'package.json'), 'utf8'))
   const patchText = readFileSync(resolve(rootDir, pkg.dsh.bundle.patch), 'utf8')
   const matches = [...patchText.matchAll(/name:\s*dsh-freehand\/([a-z0-9-]+)/g)].map(m => m[1])
-  assert.ok(matches.length >= 5)
+  assert.ok(matches.length >= 6)
+  assert.ok(matches.includes('lifecycle'))
   assert.match(patchText, /dsh-compaction-tool-result-pruner/)
   assert.match(patchText, /dsh-command-compact/)
 
@@ -174,24 +177,133 @@ test('tools plugin restricts to bash on creation or preset switch and releases o
   assert.equal(lifted, 2)
 })
 
-test('workspace plugin discovers model-invocable skills on creation and lazily on assemble after preset switch', async () => {
+test('lifecycle plugin resets default preset and migrates blank sessions on disable without touching started sessions or shutdown', async () => {
+  const ACTIVE = 2
+  const DISPOSED = 4
+  let roster = [
+    { id: 'standard' },
+    { id: 'freehand' },
+  ]
+  const agentPresets = {
+    defaultId: 'freehand',
+    config: { default: 'standard' },
+    ctx: { fiber: { state: ACTIVE } },
+    async list() {
+      return roster
+    },
+    composedPreset(agentCtx) {
+      return agentCtx.preset
+    },
+    selected: [],
+    async select(agent, presetId) {
+      this.selected.push([agent.id, presetId])
+      agent.ctx.preset = presetId
+      return presetId
+    },
+  }
+  const blankAgent = { id: 'blank-1', ctx: { preset: 'freehand' }, session: { blank: true } }
+  const startedAgent = { id: 'started-1', ctx: { preset: 'freehand' }, session: { blank: false } }
+  const agents = {
+    list() {
+      return [blankAgent, startedAgent]
+    },
+    turnBoundaryOf(session) {
+      return session.blank
+        ? { openTurnStartSeq: null, lastTurn: 0 }
+        : { openTurnStartSeq: null, lastTurn: 2 }
+    },
+  }
+  const mutations = []
+  const settings = {
+    async mutate(ns, ops) {
+      mutations.push([ns, ops])
+      agentPresets.defaultId = 'standard'
+    },
+  }
+  const cleanups = []
+  const root = {
+    fiber: { state: ACTIVE },
+    get(service) {
+      if (service === 'agentPresets') return agentPresets
+      if (service === 'agents') return agents
+      if (service === 'settings') return settings
+      return undefined
+    },
+    logger: { warn() {} },
+  }
+  const ctx = createMockContext({
+    root,
+    agentPresets,
+    agents,
+    get: root.get,
+    effect(fn) {
+      cleanups.push(fn())
+    },
+  })
+  lifecyclePlugin.apply(ctx)
+
+  // Live disable: preset disappears while Host stays ACTIVE
+  roster = [{ id: 'standard' }]
+  for (const dispose of cleanups) dispose()
+  await new Promise(resolveTimer => setTimeout(resolveTimer, 80))
+
+  assert.deepEqual(mutations, [['agent-preset-registry', [{ op: 'unset', path: ['selectedDefault'] }]]])
+  assert.deepEqual(agentPresets.selected, [['blank-1', 'standard']])
+  assert.equal(startedAgent.ctx.preset, 'freehand')
+
+  // Host shutdown: root fiber is no longer ACTIVE -> must NOT reset saved default
+  agentPresets.defaultId = 'freehand'
+  mutations.length = 0
+  const shutdownCleanups = []
+  const ctx2 = createMockContext({
+    root,
+    agentPresets,
+    agents,
+    get: root.get,
+    effect(fn) {
+      shutdownCleanups.push(fn())
+    },
+  })
+  lifecyclePlugin.apply(ctx2)
+  root.fiber.state = DISPOSED
+  for (const dispose of shutdownCleanups) dispose()
+  await new Promise(resolveTimer => setTimeout(resolveTimer, 80))
+
+  assert.equal(mutations.length, 0)
+  assert.equal(agentPresets.defaultId, 'freehand')
+})
+
+test('workspace plugin discovers model-invocable skills, refreshes on cwd change, and loads explicit /skill invocations', async () => {
+  let cwd = '/tmp/workspace-a'
   let snapshotCalls = 0
   const ctx = createMockContext({
     workingDirectory: {
       async ensure() {
-        return '/tmp/workspace'
+        return cwd
       },
     },
     skills: {
-      async snapshot() {
+      async snapshot({ cwd: dir }) {
         snapshotCalls++
         return {
           skills: [
-            { name: 'alpha', description: 'Alpha   helper', path: '/skills/alpha/SKILL.md', invocation: { modelInvocable: true } },
-            { name: 'hidden', description: 'User only', path: '/skills/hidden/SKILL.md', invocation: { modelInvocable: false } },
-            { name: 'nopath', description: 'No path', path: '', invocation: { modelInvocable: true } },
+            { name: 'alpha', description: `Alpha in ${dir}`, path: `${dir}/alpha/SKILL.md`, invocation: { modelInvocable: true, userInvocable: true } },
+            { name: 'hidden', description: 'User only', path: `${dir}/hidden/SKILL.md`, invocation: { modelInvocable: false, userInvocable: true } },
+            { name: 'nopath', description: 'No path', path: '', invocation: { modelInvocable: true, userInvocable: true } },
           ],
         }
+      },
+      async get(skillName) {
+        if (skillName === 'hidden') {
+          return {
+            name: 'hidden',
+            path: '/skills/hidden/SKILL.md',
+            resourceBase: { kind: 'directory', path: '/skills/hidden' },
+            content: 'Follow hidden checklist.',
+            invocation: { modelInvocable: false, userInvocable: true },
+          }
+        }
+        return undefined
       },
     },
   })
@@ -199,27 +311,41 @@ test('workspace plugin discovers model-invocable skills on creation and lazily o
   workspacePlugin.apply(ctx)
   const signal = new AbortController().signal
 
-  // Direct creation via agent/created
-  const session1 = createFakeSession()
-  await ctx.emit('agent/created', { agent: { session: session1 }, signal })
+  const session = createFakeSession()
+  const agent = { session }
+  await ctx.emit('agent/created', { agent, signal })
   assert.equal(ctx.contexts.length, 1)
   assert.equal(ctx.contexts[0].name, 'freehand:skills')
-  const skillsText1 = ctx.contexts[0].text({ session: session1 })
-  assert.match(skillsText1, /alpha: Alpha helper \("\/skills\/alpha\/SKILL\.md"\)/)
+  const skillsText1 = ctx.contexts[0].text({ session })
+  assert.match(skillsText1, /Alpha in \/tmp\/workspace-a/)
   assert.doesNotMatch(skillsText1, /hidden|nopath/)
   assert.equal(snapshotCalls, 1)
 
-  // Session switched into FreeHand without agent/created discovers lazily on assemble and caches result
-  const session2 = createFakeSession()
+  // Unchanged cwd reuses cache on assemble
   const assembly = { contexts: [{ name: 'freehand:skills', text: '', interpolate: false }] }
-  await ctx.dispatch('system-prompt/assemble', assembly, { agent: { session: session2 }, session: session2, signal }, async () => assembly)
-  assert.match(assembly.contexts[0].text, /alpha: Alpha helper \("\/skills\/alpha\/SKILL\.md"\)/)
-  assert.match(ctx.contexts[0].text({ session: session2 }), /alpha: Alpha helper/)
-  assert.equal(snapshotCalls, 2)
+  await ctx.dispatch('system-prompt/assemble', assembly, { agent, session, signal }, async () => assembly)
+  assert.equal(snapshotCalls, 1)
 
-  // Subsequent assemble reuses cached skill catalog without re-scanning
-  await ctx.dispatch('system-prompt/assemble', assembly, { agent: { session: session2 }, session: session2, signal }, async () => assembly)
+  // Changed cwd refreshes project skills
+  cwd = '/tmp/workspace-b'
+  await ctx.dispatch('system-prompt/assemble', assembly, { agent, session, signal }, async () => assembly)
   assert.equal(snapshotCalls, 2)
+  assert.match(assembly.contexts[0].text, /Alpha in \/tmp\/workspace-b/)
+
+  // Explicit /hidden in user prompt loads user-invocable skill (even when disable-model-invocation)
+  const userMessages = [{
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Please run /hidden on /usr/bin/foo' }],
+  }]
+  const stepDecision = await ctx.dispatch(
+    'agent/pre-step',
+    { agent, messages: userMessages, signal },
+    async () => ({ kind: 'enter', messages: userMessages }),
+  )
+  assert.equal(stepDecision.messages.length, 2)
+  assert.deepEqual(stepDecision.messages[1].source, { kind: 'skill-invocation', name: 'hidden', form: 'instructions' })
+  assert.match(stepDecision.messages[1].content[0].text, /Follow hidden checklist/)
 })
 
 test('workspace plugin handles skill discovery failure gracefully', async () => {
@@ -457,7 +583,7 @@ test('image plugin validates magic bytes, normalizes MIME type, supports double 
   assert.match(fakeImage.feedback[0].text, /not a valid PNG, JPEG, WebP, or GIF/i)
   assert.equal(admitted.length, 3)
 
-  // Truncated output is blocked
+  // Truncated output without spillPath is blocked
   const truncated = await ctx.dispatch(
     'tools/post-execute',
     baseExec,
@@ -466,6 +592,24 @@ test('image plugin validates magic bytes, normalizes MIME type, supports double 
   )
   assert.equal(truncated.kind, 'block')
   assert.match(truncated.feedback[0].text, /exceeded/i)
+
+  // Truncated output WITH spillPath reads full base64 from disk and admits the image
+  const spillDir = mkdtempSync(join(tmpdir(), 'dsh-freehand-img-'))
+  try {
+    const spillPath = join(spillDir, 'stdout.txt')
+    writeFileSync(spillPath, SAMPLE_PNG_BASE64 + '\n')
+    const fromSpill = await ctx.dispatch(
+      'tools/post-execute',
+      baseExec,
+      { isError: false, value: { kind: 'foreground', exitCode: 0, stdout: { truncated: true, text: 'aGVs', spillPath } } },
+      async () => ({ kind: 'accept', additionalContexts: [] }),
+    )
+    assert.equal(fromSpill.kind, 'accept')
+    assert.equal(admitted[3][0].mediaType, 'image/png')
+    assert.equal(admitted[3][0].data, SAMPLE_PNG_BASE64)
+  } finally {
+    rmSync(spillDir, { recursive: true, force: true })
+  }
 
   // Normal bash command passes through
   const passthrough = await ctx.dispatch(

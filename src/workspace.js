@@ -1,5 +1,9 @@
+import { randomUUID } from 'node:crypto'
+
 export const name = 'freehand-workspace'
 export const inject = ['systemPrompt', 'workingDirectory', 'skills']
+
+const SKILL_GESTURE = /(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g
 
 function skillCatalog(skills) {
   const rows = skills
@@ -14,16 +18,54 @@ function skillCatalog(skills) {
     : ['Available DSH skills. When a task matches, read its instruction file with Bash.', ...rows].join('\n')
 }
 
+function invokedSkillNames(messages) {
+  const names = []
+  for (const message of messages ?? []) {
+    if (message?.source?.kind !== 'user') continue
+    for (const block of message.content ?? []) {
+      if (block?.type !== 'text' || typeof block.text !== 'string') continue
+      for (const match of block.text.matchAll(SKILL_GESTURE)) {
+        const skillName = match[2]
+        if (skillName && !names.includes(skillName)) names.push(skillName)
+      }
+    }
+  }
+  return names
+}
+
+function renderInvokedSkill(skill) {
+  const lines = [`<skill name="${skill.name}">`]
+  if (skill.resourceBase?.kind === 'directory' && skill.resourceBase.path) {
+    lines.push(`Base directory: ${skill.resourceBase.path}`)
+  } else if (skill.path) {
+    lines.push(`Skill file: ${skill.path}`)
+  }
+  lines.push('', String(skill.content ?? '').trim(), '</skill>')
+  return lines.join('\n')
+}
+
 export function apply(ctx) {
-  const skillTexts = new WeakMap()
-  const discovered = new WeakSet()
+  const cachedBySession = new WeakMap()
 
   const discoverSkills = async (agent, signal) => {
     const session = agent?.session
     if (!session) return ''
-    if (discovered.has(session)) return skillTexts.get(session) ?? ''
+    let cwd
+    try {
+      cwd = await ctx.workingDirectory.ensure(agent, signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      const message = error instanceof Error ? error.message : String(error)
+      ctx.logger.warn('Could not resolve working directory for FreeHand skills: %s', message)
+      const previous = cachedBySession.get(session)
+      if (!previous) cachedBySession.set(session, { cwd: undefined, text: '' })
+      return previous?.text ?? ''
+    }
+
+    const cached = cachedBySession.get(session)
+    if (cached && cached.cwd === cwd) return cached.text
+
     const text = await (async () => {
-      const cwd = await ctx.workingDirectory.ensure(agent, signal)
       const snapshot = await ctx.skills.snapshot({ cwd, scope: agent, signal })
       return skillCatalog(snapshot.skills)
     })().catch(error => {
@@ -32,8 +74,7 @@ export function apply(ctx) {
       ctx.logger.warn('Could not discover DSH skills for FreeHand: %s', message)
       return ''
     })
-    discovered.add(session)
-    skillTexts.set(session, text)
+    cachedBySession.set(session, { cwd, text })
     return text
   }
 
@@ -42,11 +83,11 @@ export function apply(ctx) {
     order: 3000,
     required: true,
     interpolate: false,
-    text: ({ session }) => (session ? skillTexts.get(session) ?? '' : ''),
+    text: ({ session }) => (session ? cachedBySession.get(session)?.text ?? '' : ''),
   })
 
   ctx.on('system-prompt/assemble', async (assembly, context, next) => {
-    if (context.agent && context.session && !discovered.has(context.session)) {
+    if (context.agent && context.session) {
       const text = await discoverSkills(context.agent, context.signal)
       const existing = assembly.contexts.find(entry => entry.name === 'freehand:skills')
       if (existing) {
@@ -56,6 +97,46 @@ export function apply(ctx) {
       }
     }
     return next()
+  })
+
+  // Support explicit `/<skill-name>` user gestures in the composer without adding a model tool.
+  ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject' || signal?.aborted) return decision
+    const names = invokedSkillNames(messages)
+    if (names.length === 0 || typeof ctx.skills.get !== 'function') return decision
+
+    let cwd
+    try {
+      cwd = await ctx.workingDirectory.ensure(agent, signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return decision
+    }
+
+    const injections = []
+    for (const skillName of names) {
+      if (signal?.aborted) return decision
+      let skill
+      try {
+        skill = await ctx.skills.get(skillName, { cwd, scope: agent, signal })
+      } catch (error) {
+        if (signal?.aborted) throw error
+        const message = error instanceof Error ? error.message : String(error)
+        ctx.logger.warn('Could not load invoked DSH skill "%s" for FreeHand: %s', skillName, message)
+        continue
+      }
+      if (!skill || skill.invocation?.userInvocable === false) continue
+      injections.push({
+        id: randomUUID(),
+        role: 'user',
+        source: { kind: 'skill-invocation', name: skill.name, form: 'instructions' },
+        content: [{ type: 'text', text: renderInvokedSkill(skill) }],
+      })
+    }
+
+    if (injections.length === 0) return decision
+    return { ...decision, messages: [...decision.messages, ...injections] }
   })
 
   ctx.on('agent/created', async ({ agent, signal }) => {

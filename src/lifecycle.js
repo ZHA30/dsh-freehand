@@ -5,6 +5,18 @@ const PRESET_ID = 'freehand'
 const BUNDLE_NAME = 'dsh-freehand'
 const PRESET_ENTRY_ID = 'preset-freehand'
 const SETTINGS_NS = 'agent-preset-registry'
+const CORDIS_ROOT = Symbol.for('cordis.root')
+
+function resolveRootContext(ctx) {
+  const bySymbol = ctx[CORDIS_ROOT]
+  if (bySymbol) return bySymbol
+  try {
+    if (ctx.root) return ctx.root
+  } catch {
+    // Cordis 4.2+ (DSH 0.3.x) replaced string `ctx.root` with `ctx[Symbol.for('cordis.root')]`.
+  }
+  return ctx
+}
 
 function pickFallbackPreset(roster, configuredDefault) {
   const healthy = roster.filter(preset => preset.id !== PRESET_ID && preset.broken === undefined)
@@ -24,7 +36,7 @@ function isBlankSession(agents, agent) {
 }
 
 export function apply(ctx) {
-  const root = ctx.root ?? ctx
+  const root = resolveRootContext(ctx)
   const rootActiveState = root.fiber?.state
   let inFlight = null
 

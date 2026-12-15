@@ -231,8 +231,9 @@ test('lifecycle plugin resets default preset and migrates blank sessions on disa
     },
     logger: { warn() {} },
   }
-  const ctx = createMockContext({
-    root,
+  // Cordis 4.2 (DSH 0.3.x) exposes root via Symbol.for('cordis.root') and throws on string `ctx.root`
+  const cordis42Ctx = createMockContext({
+    [Symbol.for('cordis.root')]: root,
     agentPresets,
     agents,
     get: root.get,
@@ -240,7 +241,12 @@ test('lifecycle plugin resets default preset and migrates blank sessions on disa
       cleanups.push(fn())
     },
   })
-  lifecyclePlugin.apply(ctx)
+  Object.defineProperty(cordis42Ctx, 'root', {
+    get() {
+      throw new Error('cannot get property "root" without inject')
+    },
+  })
+  lifecyclePlugin.apply(cordis42Ctx)
 
   // Live disable: preset disappears while Host stays ACTIVE
   roster = [{ id: 'standard' }]

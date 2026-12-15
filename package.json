@@ -1,0 +1,41 @@
+{
+  "name": "dsh-freehand",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A shell-first FreeHand agent preset for DeepSeek Harness.",
+  "license": "MIT",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "agent-preset",
+    "freehand"
+  ],
+  "engines": {
+    "dsh": "0.2.2-rc.5 || 0.3.0-rc.2",
+    "node": ">=24.9.0"
+  },
+  "exports": {
+    "./tools": "./src/tools.js",
+    "./workspace": "./src/workspace.js",
+    "./overflow": "./src/overflow.js",
+    "./checkpoint": "./src/checkpoint.js",
+    "./image": "./src/image.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "src",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "check": "node --check src/tools.js && node --check src/workspace.js && node --check src/overflow.js && node --check src/checkpoint.js && node --check src/image.js && node --check tests/freehand.test.js",
+    "test": "node --test tests/*.test.js"
+  }
+}

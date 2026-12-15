@@ -1,0 +1,56 @@
+- insert:
+    - id: preset-freehand
+      name: '@deepseek-ai/dsh-agent-preset'
+      disabled: !!js process.platform === 'win32'
+      config:
+        id: freehand
+        name: FreeHand
+        description: Bash, DSH skills, model-managed history, and overflow recovery.
+        order: 6
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: true
+              includeRuntimeContext: false
+              prefix: |-
+                You are a coding agent. The harness sends you the conversation, runs the tools you call, and returns their results. You decide how to approach the task and how to use the context. Complete the user's task as accurately and efficiently as you can.
+
+                Use bash to interact with the workspace. Each call starts a fresh shell in the session's working directory unless you specify another directory. You can set a timeout for each call. For long-running work, detach the process, redirect output to a file, and inspect the log later.
+
+                When the task is done, answer the user directly and say what you produced and where.
+          - id: bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
+          - id: tool-filter
+            name: dsh-freehand/tools
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: workspace
+            name: dsh-freehand/workspace
+          - id: checkpoint
+            name: dsh-freehand/checkpoint
+          - id: image
+            name: dsh-freehand/image
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  auto: false
+                  headroomTokens: 0
+                  maxTokens: 8192
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: overflow
+                name: dsh-freehand/overflow

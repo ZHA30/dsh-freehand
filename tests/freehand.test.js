@@ -130,51 +130,33 @@ test('manifest exports match cordis.patch.yml plugin entries', async () => {
   }
 })
 
-test('tools plugin restricts to bash on creation or preset switch and releases on switch-away or unload', async () => {
-  let composedPreset = 'freehand'
-  let lifted = 0
-  const restrictions = []
-  const agent = {
-    ctx: {
-      tools: {
-        restrict(spec) {
-          restrictions.push(spec)
-          return () => {
-            lifted++
-          }
-        },
-      },
+test('tools plugin filters both declarations and lookups, including agent-local tools', () => {
+  const bash = { name: 'bash' }
+  const local = { name: 'cua_run_code' }
+  const agent = {}
+  let calls = 0
+  const root = {
+    get(name, scope) {
+      assert.equal(scope, agent)
+      calls++
+      return name === 'bash' ? bash : local
+    },
+    getAll(scope) {
+      assert.equal(scope, agent)
+      return [bash, local]
     },
   }
-  const cleanups = []
-  const ctx = createMockContext({
-    get(service) {
-      if (service === 'agents') return { get: id => (id === 's1' ? agent : undefined) }
-      if (service === 'agentPresets') return { composedPreset: () => composedPreset }
-      return undefined
+  toolsPlugin.apply({ tools: {
+    setHosts(registry) {
+      const detach = registry.include(root)
+      assert.deepEqual(registry.getAll(agent), [bash])
+      assert.equal(registry.get('bash', agent), bash)
+      assert.equal(registry.get('cua_run_code', agent), undefined)
+      assert.equal(calls, 1)
+      detach()
+      assert.deepEqual(registry.getAll(agent), [])
     },
-    effect(fn) {
-      cleanups.push(fn())
-    },
-  })
-  toolsPlugin.apply(ctx)
-
-  // Switch into freehand from another preset (without agent/created)
-  await ctx.emit('agent-preset/selected', 's1', 'freehand')
-  assert.deepEqual(restrictions, [{ allow: ['bash'] }])
-  assert.equal(lifted, 0)
-
-  // Switch away to standard releases the restriction cleanly
-  composedPreset = 'standard'
-  await ctx.emit('agent-preset/selected', 's1', 'standard')
-  assert.equal(lifted, 1)
-
-  // Switch back to freehand re-applies restriction, then plugin unload releases it
-  composedPreset = 'freehand'
-  await ctx.emit('agent-preset/selected', 's1', 'freehand')
-  assert.equal(restrictions.length, 2)
-  for (const dispose of cleanups) dispose()
-  assert.equal(lifted, 2)
+  } })
 })
 
 test('lifecycle plugin resets default preset and migrates blank sessions on disable without touching started sessions or shutdown', async () => {
@@ -262,7 +244,7 @@ test('lifecycle plugin resets default preset and migrates blank sessions on disa
   mutations.length = 0
   const shutdownCleanups = []
   const ctx2 = createMockContext({
-    root,
+    [Symbol.for('cordis.root')]: root,
     agentPresets,
     agents,
     get: root.get,
@@ -319,24 +301,17 @@ test('workspace plugin discovers model-invocable skills, refreshes on cwd change
 
   const session = createFakeSession()
   const agent = { session }
-  await ctx.emit('agent/created', { agent, signal })
-  assert.equal(ctx.contexts.length, 1)
-  assert.equal(ctx.contexts[0].name, 'freehand:skills')
-  const skillsText1 = ctx.contexts[0].text({ session })
-  assert.match(skillsText1, /Alpha in \/tmp\/workspace-a/)
-  assert.doesNotMatch(skillsText1, /hidden|nopath/)
-  assert.equal(snapshotCalls, 1)
-
-  // Unchanged cwd reuses cache on assemble
   const assembly = { contexts: [{ name: 'freehand:skills', text: '', interpolate: false }] }
-  await ctx.dispatch('system-prompt/assemble', assembly, { agent, session, signal }, async () => assembly)
-  assert.equal(snapshotCalls, 1)
-
-  // Changed cwd refreshes project skills
-  cwd = '/tmp/workspace-b'
-  await ctx.dispatch('system-prompt/assemble', assembly, { agent, session, signal }, async () => assembly)
+  const assemble = () => ctx.dispatch('system-prompt/assemble', assembly, { agent, session, signal }, async () => assembly)
+  await assemble()
+  assert.match(assembly.contexts[0].text, /Alpha in .*workspace-a/)
+  assert.doesNotMatch(assembly.contexts[0].text, /hidden|nopath/)
+  await assemble()
   assert.equal(snapshotCalls, 2)
-  assert.match(assembly.contexts[0].text, /Alpha in \/tmp\/workspace-b/)
+  cwd = '/tmp/workspace-b'
+  await assemble()
+  assert.equal(snapshotCalls, 3)
+  assert.match(assembly.contexts[0].text, /Alpha in .*workspace-b/)
 
   // Explicit /hidden in user prompt loads user-invocable skill (even when disable-model-invocation)
   const userMessages = [{
@@ -370,13 +345,12 @@ test('workspace plugin handles skill discovery failure gracefully', async () => 
   workspacePlugin.apply(ctx)
 
   const session = createFakeSession()
-  await ctx.emit('agent/created', {
-    agent: { session },
-    signal: new AbortController().signal,
-  })
+  const assembly = { contexts: [] }
+  await ctx.dispatch('system-prompt/assemble', assembly, {
+    agent: { session }, session, signal: new AbortController().signal,
+  }, async () => assembly)
   assert.equal(ctx.warnings.length, 1)
-  assert.equal(ctx.contexts.length, 1)
-  assert.equal(ctx.contexts[0].text({ session }), '')
+  assert.equal(assembly.contexts[0].text, '')
 })
 
 test('checkpoint plugin replaces older turns without shadowing mid-session system/developer messages and reports malformed payloads', async () => {
@@ -411,7 +385,7 @@ test('checkpoint plugin replaces older turns without shadowing mid-session syste
       signal,
       arguments: { command: "cat <<'DSH_CONTEXT_CHECKPOINT'\n{bad json\nDSH_CONTEXT_CHECKPOINT" },
     },
-    { isError: false, value: { exitCode: 0 } },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
     async () => ({ kind: 'accept' }),
   )
   assert.equal(badJsonDecision.kind, 'block')
@@ -434,7 +408,7 @@ test('checkpoint plugin replaces older turns without shadowing mid-session syste
         ].join('\n'),
       },
     },
-    { isError: false, value: { exitCode: 0 } },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
     async () => ({ kind: 'accept' }),
   )
   assert.equal(bothKeysDecision.kind, 'block')
@@ -447,10 +421,16 @@ test('checkpoint plugin replaces older turns without shadowing mid-session syste
   ].join('\n')
 
   const exec = { name: 'bash', agent, token: 'tok-1', callId: 'c2', signal, arguments: { command } }
+  const overridden = { kind: 'accept', content: [{ type: 'text', text: 'Host result' }] }
+  assert.equal(await ctx.dispatch(
+    'tools/post-execute', exec, { isError: false, value: { kind: 'foreground', exitCode: 0 } },
+    async () => overridden,
+  ), overridden)
+
   const postDecision = await ctx.dispatch(
     'tools/post-execute',
     exec,
-    { isError: false, value: { exitCode: 0 } },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
     async () => ({ kind: 'accept', additionalContexts: [] }),
   )
   assert.equal(postDecision.kind, 'accept')
@@ -460,7 +440,7 @@ test('checkpoint plugin replaces older turns without shadowing mid-session syste
   const dupDecision = await ctx.dispatch(
     'tools/post-execute',
     { ...exec, token: 'tok-2', callId: 'c3' },
-    { isError: false, value: { exitCode: 0 } },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
     async () => ({ kind: 'accept' }),
   )
   assert.equal(dupDecision.kind, 'block')
@@ -510,7 +490,7 @@ test('checkpoint plugin rolls up prior checkpoints across earlier steps while ke
   const postDecision = await ctx.dispatch(
     'tools/post-execute',
     exec,
-    { isError: false, value: { exitCode: 0 } },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
     async () => ({ kind: 'accept' }),
   )
   assert.equal(postDecision.kind, 'accept')
@@ -613,6 +593,22 @@ test('image plugin validates magic bytes, normalizes MIME type, supports double 
     assert.equal(fromSpill.kind, 'accept')
     assert.equal(admitted[3][0].mediaType, 'image/png')
     assert.equal(admitted[3][0].data, SAMPLE_PNG_BASE64)
+
+    ctx.attachments.imageLimits = { maxImageBytes: 8 }
+    writeFileSync(spillPath, SAMPLE_PNG_BASE64.repeat(100))
+    for (const stdout of [
+      { truncated: false, text: SAMPLE_PNG_BASE64 },
+      { truncated: true, text: '', spillPath },
+    ]) {
+      const oversized = await ctx.dispatch(
+        'tools/post-execute', baseExec,
+        { isError: false, value: { kind: 'foreground', exitCode: 0, stdout } },
+        async () => ({ kind: 'accept' }),
+      )
+      assert.equal(oversized.kind, 'block')
+      assert.match(oversized.feedback[0].text, /too large/)
+    }
+    assert.equal(admitted.length, 4)
   } finally {
     rmSync(spillDir, { recursive: true, force: true })
   }
@@ -627,7 +623,7 @@ test('image plugin validates magic bytes, normalizes MIME type, supports double 
   assert.equal(passthrough.sentinel, true)
 })
 
-test('overflow plugin retries up to maxRetries including partial surface progress and resets on idle or assistant progress', async () => {
+test('overflow plugin retries once by default after durable progress and resets on idle', async () => {
   let compactCalls = 0
   const session = createFakeSession()
   const ctx = createMockContext({
@@ -636,7 +632,7 @@ test('overflow plugin retries up to maxRetries including partial surface progres
         compactCalls++
         assert.equal(reason, 'context-overflow')
         agent.session.surface.replaceGeneration++
-        if (compactCalls === 2) throw new Error('summary API rejected after pruning')
+        if (compactCalls === 1) throw new Error('summary API rejected after pruning')
       },
     },
   })
@@ -652,23 +648,23 @@ test('overflow plugin retries up to maxRetries including partial surface progres
   )
   assert.deepEqual(first, { kind: 'retry' })
 
-  // Second attempt throws AFTER surface pruning advanced replaceGeneration -> still retries!
+  // A terminal provider rejection after compaction leaves recovery to the host.
   const second = await ctx.dispatch(
     'agent/request-error',
-    { agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal },
+    { agent, failure: { code: 'INVALID_REQUEST' }, signal },
     async () => ({ kind: 'fail' }),
   )
-  assert.deepEqual(second, { kind: 'retry' })
+  assert.deepEqual(second, { kind: 'fail' })
   assert.equal(ctx.warnings.length, 1)
 
-  // Third attempt hits default maxRetries=2 -> falls through
+  // Another overflow before a successful reply also falls through.
   const third = await ctx.dispatch(
     'agent/request-error',
     { agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal },
     async () => ({ kind: 'fail' }),
   )
   assert.deepEqual(third, { kind: 'fail' })
-  assert.equal(compactCalls, 2)
+  assert.equal(compactCalls, 1)
 
   // Reset on agent/status idle allows recovery again
   await ctx.emit('agent/status', { agent, status: 'idle' })
@@ -678,5 +674,5 @@ test('overflow plugin retries up to maxRetries including partial surface progres
     async () => ({ kind: 'fail' }),
   )
   assert.deepEqual(fourth, { kind: 'retry' })
-  assert.equal(compactCalls, 3)
+  assert.equal(compactCalls, 2)
 })

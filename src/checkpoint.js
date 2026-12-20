@@ -169,7 +169,11 @@ export function apply(ctx) {
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const parsed = parseCheckpointCommand(exec)
-    if (!parsed || result.isError || result.value?.exitCode !== 0) return next()
+    if (!parsed || result.isError || result.value?.kind !== 'foreground' || result.value.exitCode !== 0) return next()
+    const decision = await next()
+    if (decision.kind !== 'accept' || decision.content !== undefined || decision.value !== undefined || exec.signal.aborted) {
+      return decision
+    }
     if (parsed.error) {
       return { kind: 'block', feedback: feedback(parsed.error) }
     }
@@ -188,11 +192,6 @@ export function apply(ctx) {
     // Ignore an existing checkpoint on its own, so repeated attempts cannot rewrite only the summary.
     if (range.length === 0 || beforeSize <= afterSize) {
       return { kind: 'block', feedback: feedback('No eligible older history can be shortened by this checkpoint. Keep fewer completed turns or steps, or use a shorter summary.') }
-    }
-    const decision = await next()
-    if (decision.kind !== 'accept' || exec.signal.aborted) return decision
-    if (queued.has(session)) {
-      return { kind: 'block', feedback: feedback('A context checkpoint is already queued. Submit at most one per step.') }
     }
     queued.set(session, {
       token: exec.token,

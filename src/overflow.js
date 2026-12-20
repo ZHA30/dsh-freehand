@@ -1,7 +1,7 @@
 export const name = 'freehand-overflow'
 export const inject = ['compaction']
 
-const DEFAULT_MAX_RETRIES = 2
+const DEFAULT_MAX_RETRIES = 1
 
 export function apply(ctx, config = {}) {
   const maxRetries = Number.isSafeInteger(config.maxRetries) && config.maxRetries >= 0
@@ -27,6 +27,7 @@ export function apply(ctx, config = {}) {
     try {
       await ctx.compaction.compactIfNeeded(agent, 'context-overflow', signal)
     } catch (error) {
+      if (signal.aborted) return next()
       const message = error instanceof Error ? error.message : String(error)
       ctx.logger.warn('FreeHand overflow compaction failed: %s', message)
     }

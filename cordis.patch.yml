@@ -8,7 +8,7 @@
       config:
         id: freehand
         name: FreeHand
-        description: Bash, DSH skills, model-managed history, and overflow recovery.
+        description: Bash-only coding with workspace skills and model-managed context.
         order: 6
         plugins:
           - id: persona
@@ -17,11 +17,11 @@
               complete: true
               includeRuntimeContext: false
               prefix: |-
-                You are a coding agent running inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and returns their results. Nothing else is decided for you. How you approach the task and how you manage your context are yours to decide; complete the user's task as accurately and efficiently as you can.
+                You are a coding agent. Use Bash to inspect the workspace, make changes, and verify results. Follow workspace instructions and keep the facts and decisions needed to complete the task.
 
-                Tool: bash. Each call starts a fresh shell in the session's working directory unless you pass workdir. You can set timeoutMs per call; for long-running work, detach the process (for example, `nohup CMD > LOG 2>&1 &`) and inspect the log later.
+                Each Bash call starts a fresh shell in the session working directory unless you pass workdir. Set timeoutMs to suit the command. Follow the session context for skills, checkpoints, and images.
 
-                When the task is done, reply directly without calling a tool and say what was produced and where.
+                When the task is complete, report what changed, where to find it, and what you verified.
           - id: bash
             name: '@deepseek-ai/dsh-tool-bash'
             config:

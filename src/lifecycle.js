@@ -7,17 +7,6 @@ const PRESET_ENTRY_ID = 'preset-freehand'
 const SETTINGS_NS = 'agent-preset-registry'
 const CORDIS_ROOT = Symbol.for('cordis.root')
 
-function resolveRootContext(ctx) {
-  const bySymbol = ctx[CORDIS_ROOT]
-  if (bySymbol) return bySymbol
-  try {
-    if (ctx.root) return ctx.root
-  } catch {
-    // Cordis 4.2+ (DSH 0.3.x) replaced string `ctx.root` with `ctx[Symbol.for('cordis.root')]`.
-  }
-  return ctx
-}
-
 function pickFallbackPreset(roster, configuredDefault) {
   const healthy = roster.filter(preset => preset.id !== PRESET_ID && preset.broken === undefined)
   if (healthy.length === 0) return undefined
@@ -36,7 +25,7 @@ function isBlankSession(agents, agent) {
 }
 
 export function apply(ctx) {
-  const root = resolveRootContext(ctx)
+  const root = ctx[CORDIS_ROOT]
   const rootActiveState = root.fiber?.state
   let inFlight = null
 
@@ -58,7 +47,7 @@ export function apply(ctx) {
       }
       if (typeof pluginManager.listPlugins === 'function') {
         const plugins = await pluginManager.listPlugins()
-        const presetRow = plugins.find(item => item.patchId === PRESET_ENTRY_ID || item.entryId === PRESET_ENTRY_ID)
+        const presetRow = plugins.find(item => item.patchId === PRESET_ENTRY_ID)
         if (presetRow && presetRow.enabled === false) return true
       }
     } catch {

@@ -1,9 +1,13 @@
 {
   "name": "dsh-freehand",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "A shell-first FreeHand agent preset for DeepSeek Harness.",
+  "description": "A Bash-only coding preset with workspace skills and context checkpoints for DeepSeek Harness.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZHA30/dsh-freehand.git"
+  },
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -12,7 +16,7 @@
     "freehand"
   ],
   "engines": {
-    "dsh": "0.2.2-rc.5 || 0.3.0-rc.2",
+    "dsh": "0.3.0-rc.4",
     "node": ">=24.9.0"
   },
   "exports": {
@@ -28,7 +32,8 @@
   "files": [
     "cordis.patch.yml",
     "src",
-    "README.md"
+    "README.md",
+    "design.md"
   ],
   "dsh": {
     "bundle": {

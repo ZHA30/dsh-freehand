@@ -1,4 +1,4 @@
-import { readFile, stat } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
 
 export const name = 'freehand-image'
 export const inject = ['attachments', 'systemPrompt']
@@ -34,22 +34,27 @@ function detectImageMime(base64Data) {
   return null
 }
 
-async function readBase64Output(stdout, maxImageBytes) {
+const tooLarge = 'The image is too large to attach. Resize or compress it and try again.'
+
+async function readBase64Output(stdout, maxImageBytes, signal) {
+  const maxBase64Bytes = Math.ceil(maxImageBytes * 4 / 3) + Math.ceil(maxImageBytes / 40) + 1024
   if (!stdout.truncated) {
+    if (stdout.text.length > maxBase64Bytes) return { ok: false, reason: tooLarge }
     return { ok: true, data: stdout.text.replace(/\s+/g, '') }
   }
   if (!stdout.spillPath) {
     return { ok: false, reason: 'The image exceeded the Bash output limit. Make a smaller copy and try again.' }
   }
-  const maxBase64Bytes = Math.ceil(maxImageBytes * 4 / 3) + Math.ceil(maxImageBytes / 40) + 1024
   try {
-    const info = await stat(stdout.spillPath)
-    if (info.size > maxBase64Bytes) {
-      return { ok: false, reason: 'The image is too large to attach. Resize or compress it and try again.' }
+    let raw = ''
+    // The inclusive end offset lets us detect oversize output without reading the rest.
+    for await (const chunk of createReadStream(stdout.spillPath, { end: maxBase64Bytes, signal })) {
+      raw += chunk.toString('latin1')
     }
-    const raw = await readFile(stdout.spillPath, 'utf8')
+    if (raw.length > maxBase64Bytes) return { ok: false, reason: tooLarge }
     return { ok: true, data: raw.replace(/\s+/g, '') }
   } catch (error) {
+    signal.throwIfAborted()
     const message = error instanceof Error ? error.message : String(error)
     return { ok: false, reason: `Could not read full image output from Bash spill file: ${message}` }
   }
@@ -64,8 +69,13 @@ export function apply(ctx) {
     const declaredMediaType = commandPattern.exec(command.trim())?.[1]
     if (!declaredMediaType || result.value?.kind !== 'foreground' || result.value.exitCode !== 0) return next()
 
+    const decision = await next()
+    if (decision.kind !== 'accept' || decision.content !== undefined || decision.value !== undefined || exec.signal.aborted) {
+      return decision
+    }
+
     const maxImageBytes = ctx.attachments.imageLimits?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES
-    const output = await readBase64Output(result.value.stdout, maxImageBytes)
+    const output = await readBase64Output(result.value.stdout, maxImageBytes, exec.signal)
     if (!output.ok) return block(output.reason)
 
     const { data } = output
@@ -76,14 +86,13 @@ export function apply(ctx) {
       return block('The file is not a valid PNG, JPEG, WebP, or GIF image.')
     }
 
-    const decision = await next()
-    if (decision.kind !== 'accept' || decision.content !== undefined || decision.value !== undefined || exec.signal.aborted) {
-      return decision
-    }
+    if (Buffer.byteLength(data, 'base64') > maxImageBytes) return block(tooLarge)
+    exec.signal.throwIfAborted()
     try {
       const images = await ctx.attachments.admitPromptContent([{ type: 'image', mediaType: detectedMediaType, data }])
       return { kind: 'accept', content: images, additionalContexts: decision.additionalContexts }
     } catch (error) {
+      exec.signal.throwIfAborted()
       const message = error instanceof Error ? error.message : String(error)
       return block('DSH could not attach the image. Check the image format and size. ' + message)
     }

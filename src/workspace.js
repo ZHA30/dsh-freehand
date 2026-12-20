@@ -45,37 +45,17 @@ function renderInvokedSkill(skill) {
 }
 
 export function apply(ctx) {
-  const cachedBySession = new WeakMap()
-
   const discoverSkills = async (agent, signal) => {
-    const session = agent?.session
-    if (!session) return ''
-    let cwd
     try {
-      cwd = await ctx.workingDirectory.ensure(agent, signal)
-    } catch (error) {
-      if (signal?.aborted) throw error
-      const message = error instanceof Error ? error.message : String(error)
-      ctx.logger.warn('Could not resolve working directory for FreeHand skills: %s', message)
-      const previous = cachedBySession.get(session)
-      if (!previous) cachedBySession.set(session, { cwd: undefined, text: '' })
-      return previous?.text ?? ''
-    }
-
-    const cached = cachedBySession.get(session)
-    if (cached && cached.cwd === cwd) return cached.text
-
-    const text = await (async () => {
+      const cwd = await ctx.workingDirectory.ensure(agent, signal)
       const snapshot = await ctx.skills.snapshot({ cwd, scope: agent, signal })
       return skillCatalog(snapshot.skills)
-    })().catch(error => {
+    } catch (error) {
       if (signal?.aborted) throw error
       const message = error instanceof Error ? error.message : String(error)
       ctx.logger.warn('Could not discover DSH skills for FreeHand: %s', message)
       return ''
-    })
-    cachedBySession.set(session, { cwd, text })
-    return text
+    }
   }
 
   ctx.systemPrompt.context({
@@ -83,7 +63,7 @@ export function apply(ctx) {
     order: 3000,
     required: true,
     interpolate: false,
-    text: ({ session }) => (session ? cachedBySession.get(session)?.text ?? '' : ''),
+    text: '',
   })
 
   ctx.on('system-prompt/assemble', async (assembly, context, next) => {
@@ -137,9 +117,5 @@ export function apply(ctx) {
 
     if (injections.length === 0) return decision
     return { ...decision, messages: [...decision.messages, ...injections] }
-  })
-
-  ctx.on('agent/created', async ({ agent, signal }) => {
-    await discoverSkills(agent, signal)
   })
 }

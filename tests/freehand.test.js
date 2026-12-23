@@ -127,26 +127,43 @@ test('manifest exports match cordis.patch.yml plugin entries', async () => {
   }
 })
 
-test('tools plugin restricts inherited tools and guards non-bash agent-local tools without overriding setHosts', () => {
-  const restricted = []
-  const guards = []
+test('tools plugin installs a bash-only preset root without overriding setHosts', () => {
+  let installedRoot
+  let uninclude
+  const bashTool = { name: 'bash' }
+  const ptcTool = { name: 'cua_run_code' }
+  const readTool = { name: 'read' }
+  const registrations = {
+    get(name) {
+      return [bashTool, ptcTool, readTool].find(tool => tool.name === name)
+    },
+    getAll() {
+      return [bashTool, ptcTool, readTool]
+    },
+  }
+
   toolsPlugin.apply({
     tools: {
-      restrict(filter) {
-        restricted.push(filter)
-      },
-      guard(fn) {
-        guards.push(fn)
+      setRoot(registry) {
+        installedRoot = registry
+        uninclude = registry.include(registrations)
       },
       setHosts() {
         throw new Error('setHosts must not be called so exec-host-policy stays intact')
       },
     },
   })
-  assert.deepEqual(restricted, [{ allow: [] }])
-  assert.equal(guards.length, 1)
-  assert.equal(guards[0]({ name: 'bash' }), undefined)
-  assert.match(guards[0]({ name: 'cua_run_code' }), /only allows the bash tool/i)
+
+  assert.ok(installedRoot)
+  assert.equal(installedRoot.get('bash'), bashTool)
+  assert.equal(installedRoot.get('cua_run_code'), undefined)
+  assert.equal(installedRoot.get('read'), undefined)
+  assert.deepEqual(installedRoot.getAll(), [bashTool])
+  assert.throws(() => installedRoot.register(), /preset tool root/i)
+
+  uninclude()
+  assert.equal(installedRoot.get('bash'), undefined)
+  assert.deepEqual(installedRoot.getAll(), [])
 })
 
 test('lifecycle plugin resets default preset and migrates blank sessions on disable without touching started sessions or shutdown', async () => {

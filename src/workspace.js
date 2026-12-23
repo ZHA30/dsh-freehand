@@ -49,19 +49,49 @@ function renderInvokedSkill(skill) {
   return lines.join('\n')
 }
 
-function formatContextMeter(pressure) {
+const HIGH_PRESSURE_RATIO = 0.5
+const IN_TURN_DELTA_RATIO = 0.1
+const HIGH_PRESSURE_DELTA_RATIO = 0.05
+const DROP_DELTA_RATIO = 0.15
+const FALLBACK_DELTA_TOKENS = 20_000
+
+function readPressure(pressure) {
   const tokens = pressure?.pressureTokens
   if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return null
-  const formattedTokens = Math.round(tokens).toLocaleString('en-US')
   const windowSize = pressure?.contextWindow
-  if (typeof windowSize === 'number' && Number.isFinite(windowSize) && windowSize > 0) {
-    const pct = Math.round((tokens / windowSize) * 100)
-    return `[Context: ${formattedTokens} / ${Math.round(windowSize).toLocaleString('en-US')} tokens (${pct}%)]`
+  const hasWindow = typeof windowSize === 'number' && Number.isFinite(windowSize) && windowSize > 0
+  return {
+    tokens,
+    windowSize: hasWindow ? windowSize : null,
+    ratio: hasWindow ? tokens / windowSize : null,
+  }
+}
+
+function shouldEmitMeter(step, current, previous) {
+  if (step === 1) return true
+  if (current.ratio !== null) {
+    if (!previous || previous.ratio === null) return current.ratio >= HIGH_PRESSURE_RATIO
+    const delta = current.ratio - previous.ratio
+    if (delta >= IN_TURN_DELTA_RATIO) return true
+    if (current.ratio >= HIGH_PRESSURE_RATIO && delta >= HIGH_PRESSURE_DELTA_RATIO) return true
+    if (previous.ratio - current.ratio >= DROP_DELTA_RATIO) return true
+    return false
+  }
+  if (!previous) return current.tokens >= FALLBACK_DELTA_TOKENS
+  return Math.abs(current.tokens - previous.tokens) >= FALLBACK_DELTA_TOKENS
+}
+
+function formatContextMeter(current) {
+  const formattedTokens = Math.round(current.tokens).toLocaleString('en-US')
+  if (current.windowSize !== null) {
+    const pct = Math.round(current.ratio * 100)
+    return `[Context: ${formattedTokens} / ${Math.round(current.windowSize).toLocaleString('en-US')} tokens (${pct}%)]`
   }
   return `[Context: ${formattedTokens} tokens]`
 }
 
 export function apply(ctx) {
+  const lastMeter = new WeakMap()
   const discoverSkills = async (agent, signal) => {
     try {
       const cwd = await ctx.workingDirectory.ensure(agent, signal)
@@ -137,8 +167,10 @@ export function apply(ctx) {
     const hasMeter = decision.messages.some(m => m?.source?.kind === 'freehand/meter')
     if (!emptyFirstStep && !hasMeter && agent?.session && typeof ctx.tokenMeter?.contextPressure === 'function') {
       try {
-        const meterText = formatContextMeter(ctx.tokenMeter.contextPressure(agent.session))
-        if (meterText) {
+        const current = readPressure(ctx.tokenMeter.contextPressure(agent.session))
+        if (current && shouldEmitMeter(step, current, lastMeter.get(agent.session))) {
+          const meterText = formatContextMeter(current)
+          lastMeter.set(agent.session, current)
           injections.push({
             id: randomUUID(),
             role: 'user',

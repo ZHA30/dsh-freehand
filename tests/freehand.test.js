@@ -1115,3 +1115,63 @@ test('lifecycle plugin falls back to next healthy preset when standard is missin
   assert.deepEqual(updates, [['agent-preset-registry', { selectedDefault: 'minimal' }]])
   assert.deepEqual(agentPresets.selected, [['blank-2', 'minimal']])
 })
+
+test('workspace plugin throttles in-turn context meter and emits on turn start, pressure jumps, high pressure, and drops', async () => {
+  let pressure = { pressureTokens: 2_500, contextWindow: 100_000 }
+  const ctx = createMockContext({
+    systemPrompt: { context() {} },
+    workingDirectory: { async ensure() { return '/tmp' } },
+    skills: { async snapshot() { return { skills: [] } } },
+    tokenMeter: { contextPressure() { return pressure } },
+  })
+  workspacePlugin.apply(ctx)
+
+  const agent = { session: { id: 'sess-throttle' } }
+  const runStep = (step, hasUserMsg = true) => ctx.dispatch(
+    'agent/pre-step',
+    { agent, messages: [], step, signal: undefined },
+    async () => ({
+      kind: 'continue',
+      messages: hasUserMsg ? [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }] : [],
+    }),
+  )
+
+  // Turn 1 step 2 at 2.5% (below 50%, no prior meter): suppressed
+  let res = await runStep(2, false)
+  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 0)
+
+  // Turn 2 step 1 at 3%: emitted (per-turn baseline)
+  pressure = { pressureTokens: 3_000, contextWindow: 100_000 }
+  res = await runStep(1, true)
+  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
+
+  // Turn 2 step 2 at 8% (+5% < 10% below 50%): suppressed
+  pressure = { pressureTokens: 8_000, contextWindow: 100_000 }
+  res = await runStep(2, false)
+  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 0)
+
+  // Turn 2 step 3 at 14% (+11% >= 10%): emitted
+  pressure = { pressureTokens: 14_000, contextWindow: 100_000 }
+  res = await runStep(3, false)
+  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
+
+  // Turn 2 step 4 at 52% (>= 50%): emitted
+  pressure = { pressureTokens: 52_000, contextWindow: 100_000 }
+  res = await runStep(4, false)
+  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
+
+  // Turn 2 step 5 at 55% (+3% < 5% at high pressure): suppressed
+  pressure = { pressureTokens: 55_000, contextWindow: 100_000 }
+  res = await runStep(5, false)
+  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 0)
+
+  // Turn 2 step 6 at 58% (+6% >= 5% at high pressure): emitted
+  pressure = { pressureTokens: 58_000, contextWindow: 100_000 }
+  res = await runStep(6, false)
+  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
+
+  // Turn 2 step 7 after checkpoint drop to 20% (-38% >= 15%): emitted
+  pressure = { pressureTokens: 20_000, contextWindow: 100_000 }
+  res = await runStep(7, false)
+  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
+})

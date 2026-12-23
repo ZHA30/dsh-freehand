@@ -78,11 +78,12 @@ function selectLargestBalancedRun(candidates) {
   return { range: largest, size: largestSize }
 }
 
-function olderTurns(session, keepRecentTurns) {
+async function olderTurns(session, keepRecentTurns) {
+  const events = await session.readEvents()
   let startOfRetainedTurns
   let turns = 0
-  for (let seq = session.seq - 1; seq >= 0; seq--) {
-    if (session.eventAt(seq)?.type !== 'turn/start') continue
+  for (let seq = events.length - 1; seq >= 0; seq--) {
+    if (events[seq]?.type !== 'turn/start') continue
     // Retain the active turn plus the requested number of completed turns.
     if (turns++ === keepRecentTurns) {
       startOfRetainedTurns = seq
@@ -94,7 +95,7 @@ function olderTurns(session, keepRecentTurns) {
   // Never shadow system/message or developer/message nodes; split around them if present.
   const candidates = []
   for (const seq of session.surface.nodes) {
-    const event = session.eventAt(seq)
+    const event = events[seq]
     if (!event) return { range: [], size: 0 }
     // Earlier checkpoint events can have a newer sequence than their visible position.
     if (seq >= startOfRetainedTurns && event.data?.source?.kind !== 'freehand/checkpoint') break
@@ -107,16 +108,19 @@ function olderTurns(session, keepRecentTurns) {
   return selectLargestBalancedRun(candidates)
 }
 
-function isStepFoldableCheckpoint(event) {
-  return event?.type === 'user/message' && event.data?.source?.kind === 'freehand/checkpoint'
+function isStepFoldableNotice(event) {
+  if (event?.type !== 'user/message') return false
+  const kind = event.data?.source?.kind
+  return kind === 'freehand/checkpoint' || kind === 'freehand/meter'
 }
 
-function earlierSteps(session, keepRecentSteps) {
+async function earlierSteps(session, keepRecentSteps) {
+  const events = await session.readEvents()
   let turnStart
   let cutoff
   let steps = 0
-  for (let seq = session.seq - 1; seq >= 0; seq--) {
-    const event = session.eventAt(seq)
+  for (let seq = events.length - 1; seq >= 0; seq--) {
+    const event = events[seq]
     if (event?.type === 'turn/start') {
       turnStart = seq
       break
@@ -126,11 +130,21 @@ function earlierSteps(session, keepRecentSteps) {
   if (turnStart === undefined || cutoff === undefined) return { range: [], size: 0 }
 
   // Human prompts, steering, and workspace instructions stay hard boundaries; earlier checkpoints may roll up with steps.
+  // Track visible position in surface.nodes so prior checkpoints (whose seq may be >= cutoff) still roll up.
   const candidates = []
+  let inTurn = false
   for (const seq of session.surface.nodes) {
-    const event = session.eventAt(seq)
-    if (seq > turnStart && seq < cutoff
-      && (event?.type === 'assistant/message' || event?.type === 'tool/result' || isStepFoldableCheckpoint(event))) {
+    const event = events[seq]
+    if (!event) return { range: [], size: 0 }
+    const isNotice = isStepFoldableNotice(event)
+    if (!isNotice) {
+      if (seq <= turnStart) continue
+      if (seq >= cutoff) break
+      inTurn = true
+    } else if (!inTurn) {
+      continue
+    }
+    if (event.type === 'assistant/message' || event.type === 'tool/result' || isNotice) {
       candidates.push(event)
     } else {
       candidates.push(null)
@@ -185,8 +199,8 @@ export function apply(ctx) {
     }
 
     const { range, size: beforeSize } = request.keepRecentSteps === undefined
-      ? olderTurns(session, request.keepRecentTurns)
-      : earlierSteps(session, request.keepRecentSteps)
+      ? await olderTurns(session, request.keepRecentTurns)
+      : await earlierSteps(session, request.keepRecentSteps)
     const content = feedback('Earlier conversation summarized by the assistant:\n\n' + request.summary)
     const afterSize = JSON.stringify(content).length
     // Ignore an existing checkpoint on its own, so repeated attempts cannot rewrite only the summary.
@@ -196,6 +210,7 @@ export function apply(ctx) {
     queued.set(session, {
       token: exec.token,
       generation: session.surface.replaceGeneration,
+      queuedAtSeq: typeof session.seq === 'number' ? session.seq : 0,
       range: range.map(event => event.seq),
       content,
       ready: false,
@@ -224,9 +239,10 @@ export function apply(ctx) {
     queued.delete(session)
     if (session.surface.replaceGeneration !== checkpoint.generation) return decision
 
+    const events = await session.readEvents(checkpoint.queuedAtSeq)
     let trigger
-    for (let seq = session.seq - 1; seq >= 0; seq--) {
-      const event = session.eventAt(seq)
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]
       if (event?.type === 'step/start' || event?.type === 'turn/start') break
       if (event?.type === 'tool/result' && event.data.message.toolCallId === checkpoint.callId) {
         if (!event.data.message.isError) trigger = event.seq
@@ -265,6 +281,6 @@ cat <<'${delimiter}'
 {"keepRecentTurns":1,"summary":"Facts and decisions to carry forward"}
 ${delimiter}
 
-Use keepRecentTurns to shorten completed turns, or replace it with keepRecentSteps to shorten an earlier contiguous block of assistant and tool messages in the active turn. The number is how many recent completed turns or steps to keep. The active Bash step, user messages in the active turn, and the visible session history are retained.`,
+Use keepRecentTurns to shorten completed turns, or replace it with keepRecentSteps to shorten an earlier contiguous block of assistant and tool messages in the active turn. The number is how many recent completed turns or steps to keep. Keep the summary concise. The active Bash step, user messages in the active turn, and the visible session history are retained.`,
   })
 }

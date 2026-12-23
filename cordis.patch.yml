@@ -17,7 +17,7 @@
               complete: true
               includeRuntimeContext: false
               prefix: |-
-                You are a coding agent. Use Bash to inspect the workspace, make changes, and verify results. Follow workspace instructions and keep the facts and decisions needed to complete the task.
+                You are a coding agent. Use `bash` to inspect files, make edits, and verify results. Follow workspace instructions and keep the facts and decisions needed to complete the task.
 
                 Each Bash call starts a fresh shell in the session working directory unless you pass workdir. Set timeoutMs to suit the command. Follow the session context for skills, checkpoints, and images.
 
@@ -57,9 +57,9 @@
               - id: tool-result-pruner
                 name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
+                  thresholdChars: 40000
+                  headChars: 20000
+                  tailChars: 10000
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: overflow

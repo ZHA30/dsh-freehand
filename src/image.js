@@ -3,7 +3,10 @@ import { createReadStream } from 'node:fs'
 export const name = 'freehand-image'
 export const inject = ['attachments', 'systemPrompt']
 
-const commandPattern = /^base64\s*<\s*(?:'[^'\r\n]+'|"[^"\r\n]+")\s+#\s*DSH_VIEW_IMAGE\s+(image\/(?:png|jpeg|webp|gif))$/
+const imageArg = `(?:'[^'\\r\\n]+'|"[^"\\r\\n]+"|[^\\s'"#;&|<>\`$\\\\]+)`
+const commandPattern = new RegExp(
+  `^base64(?:\\s+-[wb]\\s*0)?(?:\\s*<\\s*|\\s+-i\\s+|\\s+)${imageArg}\\s+#\\s*DSH_VIEW_IMAGE\\s+(image/(?:png|jpeg|webp|gif))$`,
+)
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/
 const DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
@@ -37,6 +40,7 @@ function detectImageMime(base64Data) {
 const tooLarge = 'The image is too large to attach. Resize or compress it and try again.'
 
 async function readBase64Output(stdout, maxImageBytes, signal) {
+  if (!stdout) return { ok: true, data: '' }
   const maxBase64Bytes = Math.ceil(maxImageBytes * 4 / 3) + Math.ceil(maxImageBytes / 40) + 1024
   if (!stdout.truncated) {
     if (stdout.text.length > maxBase64Bytes) return { ok: false, reason: tooLarge }

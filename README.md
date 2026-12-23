@@ -15,7 +15,7 @@ Restart DSH and select **FreeHand** in a new session. Each Bash call uses a fres
 
 ## Behavior
 
-- **Workspace context.** DSH loads `AGENTS.md` and discovers skills for the current working directory. The model can read listed skills with Bash. Users can invoke permitted skills with `/skill-name`.
+- **Workspace context & meter.** DSH loads `AGENTS.md` and discovers skills for the current working directory. The model can read listed skills with Bash, users can invoke permitted skills with `/skill-name`, and a 1-line native context usage meter is appended when token pressure is available.
 - **Conversation checkpoints.** The model can summarize older completed turns or earlier steps in the active turn. Checkpoints shorten the context sent to the model while preserving the session log.
 - **Images.** FreeHand bounds reads of marked Bash output, then DSH fully decodes and admits PNG, JPEG, WebP, or GIF attachments.
 - **Compaction.** Run `/compact` while idle. Fixed-threshold compaction is off. On context overflow, FreeHand retries at most once by default, after a durable context replacement.

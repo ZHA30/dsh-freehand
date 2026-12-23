@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto'
 
 export const name = 'freehand-workspace'
-export const inject = ['systemPrompt', 'workingDirectory', 'skills']
+export const inject = {
+  systemPrompt: { required: true },
+  workingDirectory: { required: true },
+  skills: { required: true },
+  tokenMeter: { required: false },
+}
 
 const SKILL_GESTURE = /(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g
 
@@ -44,6 +49,18 @@ function renderInvokedSkill(skill) {
   return lines.join('\n')
 }
 
+function formatContextMeter(pressure) {
+  const tokens = pressure?.pressureTokens
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return null
+  const formattedTokens = Math.round(tokens).toLocaleString('en-US')
+  const windowSize = pressure?.contextWindow
+  if (typeof windowSize === 'number' && Number.isFinite(windowSize) && windowSize > 0) {
+    const pct = Math.round((tokens / windowSize) * 100)
+    return `[Context: ${formattedTokens} / ${Math.round(windowSize).toLocaleString('en-US')} tokens (${pct}%)]`
+  }
+  return `[Context: ${formattedTokens} tokens]`
+}
+
 export function apply(ctx) {
   const discoverSkills = async (agent, signal) => {
     try {
@@ -79,40 +96,59 @@ export function apply(ctx) {
     return next()
   })
 
-  // Support explicit `/<skill-name>` user gestures in the composer without adding a model tool.
-  ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
+  // Support explicit `/<skill-name>` user gestures and read-only native context metering.
+  ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next) => {
     const decision = await next()
     if (decision.kind === 'reject' || signal?.aborted) return decision
-    const names = invokedSkillNames(messages)
-    if (names.length === 0 || typeof ctx.skills.get !== 'function') return decision
-
-    let cwd
-    try {
-      cwd = await ctx.workingDirectory.ensure(agent, signal)
-    } catch (error) {
-      if (signal?.aborted) throw error
-      return decision
-    }
 
     const injections = []
-    for (const skillName of names) {
-      if (signal?.aborted) return decision
-      let skill
+    const names = invokedSkillNames(messages)
+    if (names.length > 0 && typeof ctx.skills.get === 'function') {
+      let cwd
       try {
-        skill = await ctx.skills.get(skillName, { cwd, scope: agent, signal })
+        cwd = await ctx.workingDirectory.ensure(agent, signal)
       } catch (error) {
         if (signal?.aborted) throw error
-        const message = error instanceof Error ? error.message : String(error)
-        ctx.logger.warn('Could not load invoked DSH skill "%s" for FreeHand: %s', skillName, message)
-        continue
       }
-      if (!skill || skill.invocation?.userInvocable === false) continue
-      injections.push({
-        id: randomUUID(),
-        role: 'user',
-        source: { kind: 'skill-invocation', name: skill.name, form: 'instructions' },
-        content: [{ type: 'text', text: renderInvokedSkill(skill) }],
-      })
+      if (cwd !== undefined) {
+        for (const skillName of names) {
+          if (signal?.aborted) return decision
+          let skill
+          try {
+            skill = await ctx.skills.get(skillName, { cwd, scope: agent, signal })
+          } catch (error) {
+            if (signal?.aborted) throw error
+            const message = error instanceof Error ? error.message : String(error)
+            ctx.logger.warn('Could not load invoked DSH skill "%s" for FreeHand: %s', skillName, message)
+            continue
+          }
+          if (!skill || skill.invocation?.userInvocable === false) continue
+          injections.push({
+            id: randomUUID(),
+            role: 'user',
+            source: { kind: 'skill-invocation', name: skill.name, form: 'instructions' },
+            content: [{ type: 'text', text: renderInvokedSkill(skill) }],
+          })
+        }
+      }
+    }
+
+    const emptyFirstStep = step === 1 && decision.messages.length === 0 && injections.length === 0
+    const hasMeter = decision.messages.some(m => m?.source?.kind === 'freehand/meter')
+    if (!emptyFirstStep && !hasMeter && agent?.session && typeof ctx.tokenMeter?.contextPressure === 'function') {
+      try {
+        const meterText = formatContextMeter(ctx.tokenMeter.contextPressure(agent.session))
+        if (meterText) {
+          injections.push({
+            id: randomUUID(),
+            role: 'user',
+            source: { kind: 'freehand/meter', form: 'notice', summary: meterText },
+            content: [{ type: 'text', text: meterText }],
+          })
+        }
+      } catch {
+        // Gracefully omit the meter when pressure data is unavailable.
+      }
     }
 
     if (injections.length === 0) return decision

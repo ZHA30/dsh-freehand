@@ -84,11 +84,8 @@ function createFakeSession(initialEvents = []) {
       }
       return full
     },
-    eventAt(seq) {
-      return events[seq]
-    },
-    snapshotEvents() {
-      return [...events]
+    async readEvents(fromSeq = 0, toSeqExclusive = events.length) {
+      return events.slice(fromSeq, toSeqExclusive)
     },
     append(type, data, meta) {
       const seq = events.length
@@ -130,33 +127,26 @@ test('manifest exports match cordis.patch.yml plugin entries', async () => {
   }
 })
 
-test('tools plugin filters both declarations and lookups, including agent-local tools', () => {
-  const bash = { name: 'bash' }
-  const local = { name: 'cua_run_code' }
-  const agent = {}
-  let calls = 0
-  const root = {
-    get(name, scope) {
-      assert.equal(scope, agent)
-      calls++
-      return name === 'bash' ? bash : local
+test('tools plugin restricts inherited tools and guards non-bash agent-local tools without overriding setHosts', () => {
+  const restricted = []
+  const guards = []
+  toolsPlugin.apply({
+    tools: {
+      restrict(filter) {
+        restricted.push(filter)
+      },
+      guard(fn) {
+        guards.push(fn)
+      },
+      setHosts() {
+        throw new Error('setHosts must not be called so exec-host-policy stays intact')
+      },
     },
-    getAll(scope) {
-      assert.equal(scope, agent)
-      return [bash, local]
-    },
-  }
-  toolsPlugin.apply({ tools: {
-    setHosts(registry) {
-      const detach = registry.include(root)
-      assert.deepEqual(registry.getAll(agent), [bash])
-      assert.equal(registry.get('bash', agent), bash)
-      assert.equal(registry.get('cua_run_code', agent), undefined)
-      assert.equal(calls, 1)
-      detach()
-      assert.deepEqual(registry.getAll(agent), [])
-    },
-  } })
+  })
+  assert.deepEqual(restricted, [{ allow: [] }])
+  assert.equal(guards.length, 1)
+  assert.equal(guards[0]({ name: 'bash' }), undefined)
+  assert.match(guards[0]({ name: 'cua_run_code' }), /only allows the bash tool/i)
 })
 
 test('lifecycle plugin resets default preset and migrates blank sessions on disable without touching started sessions or shutdown', async () => {
@@ -508,6 +498,149 @@ test('checkpoint plugin rolls up prior checkpoints across earlier steps while ke
   assert.ok(session.surface.nodes.includes(9))
 })
 
+test('checkpoint plugin earlierSteps rolls up prior in-turn checkpoint with seq >= cutoff while excluding earlier-turn checkpoints', async () => {
+  const ctx = createMockContext()
+  checkpointPlugin.apply(ctx)
+
+  const longOutput = 'z'.repeat(500)
+  const session = createFakeSession([
+    { type: 'turn/start', data: {} }, // 0
+    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Turn 1' }] } }, // 1
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 done' }] } } }, // 2
+    { type: 'turn/start', data: {} }, // 3 (turnStart)
+    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Turn 2' }] } }, // 4
+    { type: 'step/start', data: {} }, // 5 (step 1)
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 's1', name: 'bash', arguments: {} }] } } }, // 6
+    { type: 'tool/result', data: { message: { role: 'tool', toolCallId: 's1', content: [{ type: 'text', text: longOutput }] } } }, // 7
+    { type: 'step/start', data: {} }, // 8 (step 2)
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 's2', name: 'bash', arguments: {} }] } } }, // 9
+    { type: 'tool/result', data: { message: { role: 'tool', toolCallId: 's2', content: [{ type: 'text', text: longOutput }] } } }, // 10
+    { type: 'step/start', data: {} }, // 11 (step 3 -> cutoff for keepRecentSteps: 1)
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 's3', name: 'bash', arguments: {} }] } } }, // 12
+    { type: 'tool/result', data: { message: { role: 'tool', toolCallId: 's3', content: [{ type: 'text', text: 'recent' }] } } }, // 13
+    { type: 'step/start', data: {} }, // 14 (active step)
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 's4', name: 'bash', arguments: {} }] } } }, // 15
+  ])
+
+  // Simulate an earlier-turn checkpoint (seq 16, placed at surface position of seqs 1..2)
+  session.append('user/message', {
+    id: 'ckpt-old-turn',
+    role: 'user',
+    source: { kind: 'freehand/checkpoint', form: 'notice', summary: 'Assistant shortened earlier context' },
+    content: [{ type: 'text', text: 'Turn 1 summary' }],
+  }, { surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 }, sourceEventSeqs: [1, 2] })
+
+  // Simulate a prior in-turn checkpoint (seq 17 >= cutoff 11, placed at surface position of seqs 6..7)
+  session.append('user/message', {
+    id: 'ckpt-step1',
+    role: 'user',
+    source: { kind: 'freehand/checkpoint', form: 'notice', summary: 'Assistant shortened earlier context' },
+    content: [{ type: 'text', text: 'Step 1 summary' }],
+  }, { surfaceOp: { op: 'replace', startSeq: 6, endSeq: 7 }, sourceEventSeqs: [6, 7] })
+
+  const agent = { session }
+  const signal = new AbortController().signal
+  const command = [
+    "cat <<'DSH_CONTEXT_CHECKPOINT'",
+    JSON.stringify({ keepRecentSteps: 1, summary: 'Steps 1-2 summarized.' }),
+    'DSH_CONTEXT_CHECKPOINT',
+  ].join('\n')
+
+  const exec = { name: 'bash', agent, token: 'tok-rollup', callId: 's4', signal, arguments: { command } }
+  const postDecision = await ctx.dispatch(
+    'tools/post-execute',
+    exec,
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
+    async () => ({ kind: 'accept' }),
+  )
+  assert.equal(postDecision.kind, 'accept')
+
+  await ctx.emit('tools/result', exec, { isError: false })
+  session.push({
+    type: 'tool/result',
+    data: { message: { role: 'tool', toolCallId: 's4', isError: false, content: postDecision.content } },
+  })
+  await ctx.dispatch('agent/pre-step', { agent, signal }, async () => ({ kind: 'enter', messages: [] }))
+
+  const latest = session.appended.at(-1)
+  // Rolls up seq 17 (prior in-turn checkpoint) + seqs 9..10 (step 2); keeps seq 16 (earlier-turn checkpoint) and seqs 12..13 (step 3)
+  assert.deepEqual(latest.meta.surfaceOp, { op: 'replace', startSeq: 17, endSeq: 10 })
+  assert.ok(session.surface.nodes.includes(16))
+  assert.ok(session.surface.nodes.includes(12))
+  assert.ok(session.surface.nodes.includes(13))
+})
+
+test('checkpoint plugin enforces summary length, size reduction, stale generation drop, and error/turn-end cleanup', async () => {
+  const ctx = createMockContext()
+  checkpointPlugin.apply(ctx)
+
+  const session = createFakeSession([
+    { type: 'turn/start', data: {} },
+    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Hi' }] } },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Short' }] } } },
+    { type: 'turn/start', data: {} },
+    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Next' }] } },
+    { type: 'step/start', data: {} },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'e1', name: 'bash', arguments: {} }] } } },
+  ])
+  const agent = { session }
+  const signal = new AbortController().signal
+
+  const makeCmd = payload => ["cat <<'DSH_CONTEXT_CHECKPOINT'", JSON.stringify(payload), 'DSH_CONTEXT_CHECKPOINT'].join('\n')
+
+  // Summary > 8000 chars is blocked
+  const tooLong = await ctx.dispatch(
+    'tools/post-execute',
+    { name: 'bash', agent, token: 't-long', callId: 'e1', signal, arguments: { command: makeCmd({ keepRecentTurns: 0, summary: 'a'.repeat(8001) }) } },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
+    async () => ({ kind: 'accept' }),
+  )
+  assert.equal(tooLong.kind, 'block')
+  assert.match(tooLong.feedback[0].text, /8000/)
+
+  // beforeSize <= afterSize is blocked
+  const notShorter = await ctx.dispatch(
+    'tools/post-execute',
+    { name: 'bash', agent, token: 't-short', callId: 'e1', signal, arguments: { command: makeCmd({ keepRecentTurns: 0, summary: 'Much longer than Hi + Short' }) } },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
+    async () => ({ kind: 'accept' }),
+  )
+  assert.equal(notShorter.kind, 'block')
+  assert.match(notShorter.feedback[0].text, /shortened/i)
+
+  // Add a big turn so checkpoint can queue, then verify error cleanup and stale replaceGeneration drop
+  const bigSession = createFakeSession([
+    { type: 'turn/start', data: {} },
+    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'x'.repeat(500) }] } },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'y'.repeat(500) }] } } },
+    { type: 'turn/start', data: {} },
+    { type: 'step/start', data: {} },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'e2', name: 'bash', arguments: {} }] } } },
+  ])
+  const bigAgent = { session: bigSession }
+  const exec1 = { name: 'bash', agent: bigAgent, token: 't-err', callId: 'e2', signal, arguments: { command: makeCmd({ keepRecentTurns: 0, summary: 'Done.' }) } }
+  const q1 = await ctx.dispatch('tools/post-execute', exec1, { isError: false, value: { kind: 'foreground', exitCode: 0 } }, async () => ({ kind: 'accept' }))
+  assert.equal(q1.kind, 'accept')
+  // tools/result with isError clears queued checkpoint
+  await ctx.emit('tools/result', exec1, { isError: true })
+
+  // Queue again, then turn/end clears it
+  const exec2 = { ...exec1, token: 't-end' }
+  const q2 = await ctx.dispatch('tools/post-execute', exec2, { isError: false, value: { kind: 'foreground', exitCode: 0 } }, async () => ({ kind: 'accept' }))
+  assert.equal(q2.kind, 'accept')
+  await ctx.emit('session/event', bigSession, { type: 'turn/end' })
+
+  // Queue again, bump replaceGeneration before pre-step -> dropped without appending
+  const exec3 = { ...exec1, token: 't-stale' }
+  const q3 = await ctx.dispatch('tools/post-execute', exec3, { isError: false, value: { kind: 'foreground', exitCode: 0 } }, async () => ({ kind: 'accept' }))
+  assert.equal(q3.kind, 'accept')
+  await ctx.emit('tools/result', exec3, { isError: false })
+  bigSession.push({ type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'e2', isError: false, content: q3.content } } })
+  bigSession.surface.replaceGeneration++
+  await ctx.dispatch('agent/pre-step', { agent: bigAgent, signal }, async () => ({ kind: 'enter', messages: [] }))
+  assert.equal(bigSession.appended.length, 0)
+})
+
 test('image plugin validates magic bytes, normalizes MIME type, supports double quotes, and rejects non-images', async () => {
   const admitted = []
   const ctx = createMockContext({
@@ -675,4 +808,293 @@ test('overflow plugin retries once by default after durable progress and resets 
   )
   assert.deepEqual(fourth, { kind: 'retry' })
   assert.equal(compactCalls, 2)
+})
+
+test('calibrated preset omits progress-updates, keeps minimalist prompts, and aligns pruner thresholds', () => {
+  const patchText = readFileSync(resolve(rootDir, 'cordis.patch.yml'), 'utf8')
+  assert.doesNotMatch(patchText, /dsh-progress-updates/)
+  assert.doesNotMatch(patchText, /apply_patch|dedicated file-edit/)
+  assert.match(patchText, /thresholdChars:\s*40000/)
+  assert.match(patchText, /headChars:\s*20000/)
+  assert.match(patchText, /tailChars:\s*10000/)
+
+  const ctx = createMockContext()
+  checkpointPlugin.apply(ctx)
+  const prompt = ctx.contexts.find(c => c.name === 'freehand:checkpoint')
+  assert.ok(prompt)
+  assert.doesNotMatch(prompt.text, /goal, progress, key decisions\/findings/)
+})
+
+test('workspace plugin appends a read-only 1-line native context meter when pressure is available and omits it otherwise', async () => {
+  let pressure = { pressureTokens: 32000, contextWindow: 128000 }
+  const ctx = createMockContext({
+    workingDirectory: { async ensure() { return '/tmp/ws' } },
+    skills: { async snapshot() { return { skills: [] } } },
+    tokenMeter: {
+      contextPressure() {
+        return pressure
+      },
+    },
+  })
+  workspacePlugin.apply(ctx)
+
+  const session = createFakeSession()
+  const agent = { session }
+  const signal = new AbortController().signal
+  const userMsg = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }]
+
+  // Tokens + context window
+  const withWindow = await ctx.dispatch(
+    'agent/pre-step',
+    { agent, messages: userMsg, step: 1, signal },
+    async () => ({ kind: 'enter', messages: userMsg }),
+  )
+  assert.equal(withWindow.messages.length, 2)
+  assert.equal(withWindow.messages[1].source.kind, 'freehand/meter')
+  assert.equal(withWindow.messages[1].content[0].text, '[Context: 32,000 / 128,000 tokens (25%)]')
+
+  // Tokens without context window (on subsequent step with empty incoming messages)
+  pressure = { pressureTokens: 4500 }
+  const tokensOnly = await ctx.dispatch(
+    'agent/pre-step',
+    { agent, messages: [], step: 2, signal },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.equal(tokensOnly.messages.length, 1)
+  assert.equal(tokensOnly.messages[0].content[0].text, '[Context: 4,500 tokens]')
+
+  // Empty first-step wake must not inject meter
+  pressure = { pressureTokens: 32000, contextWindow: 128000 }
+  const emptyWake = await ctx.dispatch(
+    'agent/pre-step',
+    { agent, messages: [], step: 1, signal },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.equal(emptyWake.messages.length, 0)
+
+  // Missing or zero pressureTokens omits meter
+  pressure = {}
+  const absent = await ctx.dispatch(
+    'agent/pre-step',
+    { agent, messages: userMsg, step: 1, signal },
+    async () => ({ kind: 'enter', messages: userMsg }),
+  )
+  assert.equal(absent.messages.length, 1)
+
+  // Does not duplicate meter if decision.messages already contains one
+  pressure = { pressureTokens: 32000, contextWindow: 128000 }
+  const existingMeter = {
+    role: 'user',
+    source: { kind: 'freehand/meter', form: 'notice', summary: '[Context: 32,000 / 128,000 tokens (25%)]' },
+    content: [{ type: 'text', text: '[Context: 32,000 / 128,000 tokens (25%)]' }],
+  }
+  const noDup = await ctx.dispatch(
+    'agent/pre-step',
+    { agent, messages: userMsg, step: 2, signal },
+    async () => ({ kind: 'enter', messages: [...userMsg, existingMeter] }),
+  )
+  assert.equal(noDup.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
+})
+
+test('workspace plugin declares tokenMeter optional and ignores filesystem paths in SKILL_GESTURE', async () => {
+  assert.deepEqual(workspacePlugin.inject.tokenMeter, { required: false })
+
+  const lookedUp = []
+  const ctx = createMockContext({
+    workingDirectory: { async ensure() { return '/tmp/ws' } },
+    skills: {
+      async snapshot() { return { skills: [] } },
+      async get(name) {
+        lookedUp.push(name)
+        return undefined
+      },
+    },
+  })
+  workspacePlugin.apply(ctx)
+
+  const session = createFakeSession()
+  const agent = { session }
+  const signal = new AbortController().signal
+  const userMessages = [{
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Check /tmp/foo, /usr/local/bin, /tmp/, foo/bar, and https://example.com/baz' }],
+  }]
+  const decision = await ctx.dispatch(
+    'agent/pre-step',
+    { agent, messages: userMessages, step: 1, signal },
+    async () => ({ kind: 'enter', messages: userMessages }),
+  )
+  assert.deepEqual(lookedUp, [])
+  assert.equal(decision.messages.length, 1)
+})
+
+test('image plugin supports ergonomic base64 flags/paths, empty stdout, and admitPromptContent errors', async () => {
+  let failAdmit = false
+  const admitted = []
+  const ctx = createMockContext({
+    attachments: {
+      async admitPromptContent(items) {
+        if (failAdmit) throw new Error('decode failed')
+        admitted.push(items)
+        return [{ type: 'image', mediaType: items[0].mediaType, data: items[0].data, admitted: true }]
+      },
+    },
+  })
+  imagePlugin.apply(ctx)
+
+  const signal = new AbortController().signal
+  const okStdout = { truncated: false, text: SAMPLE_PNG_BASE64 }
+  for (const command of [
+    "base64 -w 0 < 'shot.png' # DSH_VIEW_IMAGE image/png",
+    'base64 -w0 < shot.png # DSH_VIEW_IMAGE image/png',
+    "base64 -i 'shot.png' # DSH_VIEW_IMAGE image/png",
+    'base64 shot.png # DSH_VIEW_IMAGE image/png',
+  ]) {
+    const res = await ctx.dispatch(
+      'tools/post-execute',
+      { name: 'bash', agent: {}, signal, arguments: { command } },
+      { isError: false, value: { kind: 'foreground', exitCode: 0, stdout: okStdout } },
+      async () => ({ kind: 'accept', additionalContexts: [] }),
+    )
+    assert.equal(res.kind, 'accept', `expected accept for: ${command}`)
+  }
+  assert.equal(admitted.length, 4)
+
+  // Empty / missing stdout
+  for (const stdout of [{ truncated: false, text: '   \n' }, undefined]) {
+    const emptyRes = await ctx.dispatch(
+      'tools/post-execute',
+      { name: 'bash', agent: {}, signal, arguments: { command: "base64 < 'shot.png' # DSH_VIEW_IMAGE image/png" } },
+      { isError: false, value: { kind: 'foreground', exitCode: 0, stdout } },
+      async () => ({ kind: 'accept' }),
+    )
+    assert.equal(emptyRes.kind, 'block')
+    assert.match(emptyRes.feedback[0].text, /no image data/i)
+  }
+
+  // admitPromptContent error returns block feedback
+  failAdmit = true
+  const admitErr = await ctx.dispatch(
+    'tools/post-execute',
+    { name: 'bash', agent: {}, signal, arguments: { command: "base64 < 'shot.png' # DSH_VIEW_IMAGE image/png" } },
+    { isError: false, value: { kind: 'foreground', exitCode: 0, stdout: okStdout } },
+    async () => ({ kind: 'accept' }),
+  )
+  assert.equal(admitErr.kind, 'block')
+  assert.match(admitErr.feedback[0].text, /decode failed/)
+})
+
+test('checkpoint plugin folds freehand/meter notices in earlierSteps and uses bounded readEvents on pre-step', async () => {
+  const ctx = createMockContext()
+  checkpointPlugin.apply(ctx)
+
+  const longOutput = 'm'.repeat(500)
+  const session = createFakeSession([
+    { type: 'turn/start', data: {} },
+    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Work' }] } },
+    { type: 'step/start', data: {} },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'm1', name: 'bash', arguments: {} }] } } },
+    { type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'm1', content: [{ type: 'text', text: longOutput }] } } },
+    { type: 'user/message', data: { role: 'user', source: { kind: 'freehand/meter', form: 'notice', summary: '[Context: 5,000 tokens]' }, content: [{ type: 'text', text: '[Context: 5,000 tokens]' }] } },
+    { type: 'step/start', data: {} },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'm2', name: 'bash', arguments: {} }] } } },
+    { type: 'tool/result', data: { message: { role: 'tool', toolCallId: 'm2', content: [{ type: 'text', text: longOutput }] } } },
+    { type: 'step/start', data: {} },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'm3', name: 'bash', arguments: {} }] } } },
+  ])
+
+  const readOffsets = []
+  const origReadEvents = session.readEvents.bind(session)
+  session.readEvents = async (fromSeq, toSeq) => {
+    readOffsets.push(fromSeq)
+    return origReadEvents(fromSeq, toSeq)
+  }
+
+  const agent = { session }
+  const signal = new AbortController().signal
+  const command = [
+    "cat <<'DSH_CONTEXT_CHECKPOINT'",
+    JSON.stringify({ keepRecentSteps: 0, summary: 'Steps 1-2 done.' }),
+    'DSH_CONTEXT_CHECKPOINT',
+  ].join('\n')
+
+  const exec = { name: 'bash', agent, token: 'tok-m', callId: 'm3', signal, arguments: { command } }
+  const postDecision = await ctx.dispatch(
+    'tools/post-execute',
+    exec,
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
+    async () => ({ kind: 'accept' }),
+  )
+  assert.equal(postDecision.kind, 'accept')
+
+  await ctx.emit('tools/result', exec, { isError: false })
+  session.push({
+    type: 'tool/result',
+    data: { message: { role: 'tool', toolCallId: 'm3', isError: false, content: postDecision.content } },
+  })
+  await ctx.dispatch('agent/pre-step', { agent, signal }, async () => ({ kind: 'enter', messages: [] }))
+
+  assert.equal(session.appended.length, 1)
+  // Seqs 3..8 (step 1 + freehand/meter + step 2) fold together into one checkpoint
+  assert.deepEqual(session.appended[0].meta.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 8 })
+  // pre-step readEvents used bounded offset > 0
+  assert.ok(readOffsets.at(-1) > 0)
+})
+
+test('lifecycle plugin falls back to next healthy preset when standard is missing or broken', async () => {
+  const ACTIVE = 2
+  const roster = [
+    { id: 'standard', broken: 'missing plugin' },
+    { id: 'minimal' },
+  ]
+  const agentPresets = {
+    defaultId: 'freehand',
+    config: { default: 'standard' },
+    async list() { return roster },
+    composedPreset(agentCtx) { return agentCtx.preset },
+    selected: [],
+    async select(agent, presetId) {
+      this.selected.push([agent.id, presetId])
+      agent.ctx.preset = presetId
+      return presetId
+    },
+  }
+  const blankAgent = { id: 'blank-2', ctx: { preset: 'freehand' }, session: { blank: true } }
+  const agents = {
+    list() { return [blankAgent] },
+    turnBoundaryOf() { return { openTurnStartSeq: null, lastTurn: 0 } },
+  }
+  const updates = []
+  const settings = {
+    async update(ns, patch) {
+      updates.push([ns, patch])
+      agentPresets.defaultId = patch.selectedDefault
+    },
+  }
+  const cleanups = []
+  const root = {
+    fiber: { state: ACTIVE },
+    get(service) {
+      if (service === 'agentPresets') return agentPresets
+      if (service === 'agents') return agents
+      if (service === 'settings') return settings
+      return undefined
+    },
+    logger: { warn() {} },
+  }
+  const ctx = createMockContext({
+    [Symbol.for('cordis.root')]: root,
+    agentPresets,
+    agents,
+    get: root.get,
+    effect(fn) { cleanups.push(fn()) },
+  })
+  lifecyclePlugin.apply(ctx)
+
+  for (const dispose of cleanups) dispose()
+  await new Promise(resolveTimer => setTimeout(resolveTimer, 80))
+
+  assert.deepEqual(updates, [['agent-preset-registry', { selectedDefault: 'minimal' }]])
+  assert.deepEqual(agentPresets.selected, [['blank-2', 'minimal']])
 })

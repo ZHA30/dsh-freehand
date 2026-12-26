@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "FreeHand lifecycle",
+    "description": "Resets a saved FreeHand default preset and migrates eligible blank sessions when FreeHand is disabled."
+  }
+}

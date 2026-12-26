@@ -791,17 +791,26 @@ test('overflow plugin retries once by default after durable progress and resets 
   const agent = { session }
   const signal = new AbortController().signal
 
+  // Successful finishes must pass through without retrying.
+  const okFinish = await ctx.dispatch(
+    'agent/request-finish',
+    { agent, reason: { kind: 'stop' }, signal },
+    async () => undefined,
+  )
+  assert.equal(okFinish, undefined)
+  assert.equal(compactCalls, 0)
+
   const first = await ctx.dispatch(
-    'agent/request-error',
-    { agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal },
+    'agent/request-finish',
+    { agent, reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } }, signal },
     async () => ({ kind: 'fail' }),
   )
   assert.deepEqual(first, { kind: 'retry' })
 
   // A terminal provider rejection after compaction leaves recovery to the host.
   const second = await ctx.dispatch(
-    'agent/request-error',
-    { agent, failure: { code: 'INVALID_REQUEST' }, signal },
+    'agent/request-finish',
+    { agent, reason: { kind: 'error', failure: { code: 'INVALID_REQUEST' } }, signal },
     async () => ({ kind: 'fail' }),
   )
   assert.deepEqual(second, { kind: 'fail' })
@@ -809,8 +818,8 @@ test('overflow plugin retries once by default after durable progress and resets 
 
   // Another overflow before a successful reply also falls through.
   const third = await ctx.dispatch(
-    'agent/request-error',
-    { agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal },
+    'agent/request-finish',
+    { agent, reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } }, signal },
     async () => ({ kind: 'fail' }),
   )
   assert.deepEqual(third, { kind: 'fail' })
@@ -819,8 +828,8 @@ test('overflow plugin retries once by default after durable progress and resets 
   // Reset on agent/status idle allows recovery again
   await ctx.emit('agent/status', { agent, status: 'idle' })
   const fourth = await ctx.dispatch(
-    'agent/request-error',
-    { agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal },
+    'agent/request-finish',
+    { agent, reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } }, signal },
     async () => ({ kind: 'fail' }),
   )
   assert.deepEqual(fourth, { kind: 'retry' })
@@ -831,6 +840,7 @@ test('calibrated preset omits progress-updates, keeps minimalist prompts, and al
   const patchText = readFileSync(resolve(rootDir, 'cordis.patch.yml'), 'utf8')
   assert.doesNotMatch(patchText, /dsh-progress-updates/)
   assert.doesNotMatch(patchText, /apply_patch|dedicated file-edit/)
+  assert.match(patchText, /minSummaryTokens:\s*2048/)
   assert.match(patchText, /thresholdChars:\s*40000/)
   assert.match(patchText, /headChars:\s*20000/)
   assert.match(patchText, /tailChars:\s*10000/)

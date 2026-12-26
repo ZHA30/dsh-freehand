@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "FreeHand 生命周期",
+    "description": "停用 FreeHand 时重置默认预设设置，并将空白会话切换到可用的回退预设。"
+  }
+}

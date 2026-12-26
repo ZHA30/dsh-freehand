@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH FreeHand",
+    "description": "仅使用 Bash 的编码预设，集成工作区技能、模型自管理检查点、本地图片查看与原生上下文用量提示。在 Windows 上禁用。"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH FreeHand",
+    "description": "Bash-only coding preset with workspace skills, model-managed checkpoints, local image viewing, and native context metering. Disabled on Windows."
+  }
+}

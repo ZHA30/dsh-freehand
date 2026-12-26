@@ -16,7 +16,7 @@
     "freehand"
   ],
   "engines": {
-    "dsh": "0.3.0-rc.4",
+    "dsh": "^0.4.0-alpha.2",
     "node": ">=24.9.0"
   },
   "exports": {
@@ -27,10 +27,13 @@
     "./checkpoint": "./src/checkpoint.js",
     "./image": "./src/image.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./lifecycle/locale/*.json": "./locale/lifecycle/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "cordis.patch.yml",
+    "locale",
     "src",
     "README.md",
     "design.md"

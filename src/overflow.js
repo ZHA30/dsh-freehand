@@ -15,8 +15,9 @@ export function apply(ctx, config = {}) {
   ctx.on('agent/status', ({ agent, status }) => {
     if (status === 'idle') attempts.delete(agent.session)
   })
-  ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
-    if (failure?.code !== 'CONTEXT_WINDOW_EXCEEDED' || signal?.aborted) return next()
+  ctx.on('agent/request-finish', async ({ agent, reason, signal }, next) => {
+    if (reason?.kind !== 'error' && reason?.kind !== 'aborted') return next()
+    if (reason.failure?.code !== 'CONTEXT_WINDOW_EXCEEDED' || signal?.aborted) return next()
 
     const { session } = agent
     const count = attempts.get(session) ?? 0

@@ -4,7 +4,7 @@ FreeHand is a Bash-only coding preset for DeepSeek Harness (DSH). Bash execution
 
 ## Install
 
-Requires DSH `0.3.0-rc.4` and Node.js `24.9.0` or newer. The preset is disabled on Windows.
+Requires DSH `^0.4.0-alpha.2` and Node.js `24.9.0` or newer. The preset is disabled on Windows.
 Download the `dsh-freehand-*.tgz` asset from [GitHub Releases](https://github.com/ZHA30/dsh-freehand/releases).
 
 ```sh

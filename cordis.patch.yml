@@ -54,6 +54,7 @@
                   auto: false
                   headroomTokens: 0
                   maxTokens: 8192
+                  minSummaryTokens: 2048
               - id: tool-result-pruner
                 name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:

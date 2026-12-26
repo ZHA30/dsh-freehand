@@ -1,6 +1,6 @@
 {
   "name": "dsh-freehand",
-  "version": "0.3.2",
+  "version": "2026.12.26",
   "type": "module",
   "description": "A Bash-only coding preset with workspace skills and context checkpoints for DeepSeek Harness.",
   "license": "MIT",

@@ -9,7 +9,6 @@ import * as toolsPlugin from '../src/tools.js'
 import * as workspacePlugin from '../src/workspace.js'
 import * as checkpointPlugin from '../src/checkpoint.js'
 import * as imagePlugin from '../src/image.js'
-import * as overflowPlugin from '../src/overflow.js'
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -120,7 +119,8 @@ test('manifest exports match cordis.patch.yml plugin entries', async () => {
   const pkg = JSON.parse(readFileSync(resolve(rootDir, 'package.json'), 'utf8'))
   const patchText = readFileSync(resolve(rootDir, pkg.dsh.bundle.patch), 'utf8')
   const matches = [...patchText.matchAll(/name:\s*dsh-freehand\/([a-z0-9-]+)/g)].map(m => m[1])
-  assert.equal(matches.length, 5)
+  assert.deepEqual(matches.sort(), ['checkpoint', 'image', 'tools', 'workspace'])
+  assert.equal(pkg.exports['./overflow'], undefined)
   assert.match(patchText, /dsh-compaction-tool-result-pruner/)
   assert.match(patchText, /dsh-command-compact/)
 
@@ -679,73 +679,11 @@ test('image plugin validates magic bytes, normalizes MIME type, supports double 
   assert.equal(passthrough.sentinel, true)
 })
 
-test('overflow plugin retries once by default after durable progress and resets on idle', async () => {
-  let compactCalls = 0
-  const session = createFakeSession()
-  const ctx = createMockContext({
-    compaction: {
-      async compactIfNeeded(agent, reason) {
-        compactCalls++
-        assert.equal(reason, 'context-overflow')
-        agent.session.surface.replaceGeneration++
-        if (compactCalls === 1) throw new Error('summary API rejected after pruning')
-      },
-    },
-  })
-  overflowPlugin.apply(ctx)
-
-  const agent = { session }
-  const signal = new AbortController().signal
-
-  // Successful finishes must pass through without retrying.
-  const okFinish = await ctx.dispatch(
-    'agent/request-finish',
-    { agent, reason: { kind: 'stop' }, signal },
-    async () => undefined,
-  )
-  assert.equal(okFinish, undefined)
-  assert.equal(compactCalls, 0)
-
-  const first = await ctx.dispatch(
-    'agent/request-finish',
-    { agent, reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } }, signal },
-    async () => ({ kind: 'fail' }),
-  )
-  assert.deepEqual(first, { kind: 'retry' })
-
-  // A terminal provider rejection after compaction leaves recovery to the host.
-  const second = await ctx.dispatch(
-    'agent/request-finish',
-    { agent, reason: { kind: 'error', failure: { code: 'INVALID_REQUEST' } }, signal },
-    async () => ({ kind: 'fail' }),
-  )
-  assert.deepEqual(second, { kind: 'fail' })
-  assert.equal(ctx.warnings.length, 1)
-
-  // Another overflow before a successful reply also falls through.
-  const third = await ctx.dispatch(
-    'agent/request-finish',
-    { agent, reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } }, signal },
-    async () => ({ kind: 'fail' }),
-  )
-  assert.deepEqual(third, { kind: 'fail' })
-  assert.equal(compactCalls, 1)
-
-  // Reset on agent/status idle allows recovery again
-  await ctx.emit('agent/status', { agent, status: 'idle' })
-  const fourth = await ctx.dispatch(
-    'agent/request-finish',
-    { agent, reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } }, signal },
-    async () => ({ kind: 'fail' }),
-  )
-  assert.deepEqual(fourth, { kind: 'retry' })
-  assert.equal(compactCalls, 2)
-})
-
 test('calibrated preset omits progress-updates, keeps minimalist prompts, and aligns pruner thresholds', () => {
   const patchText = readFileSync(resolve(rootDir, 'cordis.patch.yml'), 'utf8')
   assert.doesNotMatch(patchText, /dsh-progress-updates/)
   assert.doesNotMatch(patchText, /apply_patch|dedicated file-edit/)
+  assert.match(patchText, /auto: true\n\s+thresholdRatio: 1\n\s+headroomTokens: 16384\n\s+retainTail: true\n\s+retainTokens: 20000\n\s+maxOverflowRetries: 1/)
   assert.match(patchText, /minSummaryTokens:\s*2048/)
   assert.match(patchText, /thresholdChars:\s*40000/)
   assert.match(patchText, /headChars:\s*20000/)
@@ -755,6 +693,7 @@ test('calibrated preset omits progress-updates, keeps minimalist prompts, and al
   checkpointPlugin.apply(ctx)
   const prompt = ctx.contexts.find(c => c.name === 'freehand:checkpoint')
   assert.ok(prompt)
+  assert.match(prompt.text, /wait for its result before writing the answer/)
   assert.doesNotMatch(prompt.text, /goal, progress, key decisions\/findings/)
 })
 

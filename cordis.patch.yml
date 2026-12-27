@@ -48,8 +48,12 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
-                  auto: false
-                  headroomTokens: 0
+                  auto: true
+                  thresholdRatio: 1
+                  headroomTokens: 16384
+                  retainTail: true
+                  retainTokens: 20000
+                  maxOverflowRetries: 1
                   maxTokens: 8192
                   minSummaryTokens: 2048
               - id: tool-result-pruner
@@ -60,5 +64,3 @@
                   tailChars: 10000
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
-              - id: overflow
-                name: dsh-freehand/overflow

@@ -307,7 +307,7 @@ export function apply(ctx) {
     order: 3050,
     required: true,
     interpolate: false,
-    text: `When earlier conversation is no longer useful in full, you can shorten it yourself. Use one Bash call with exactly this form, replacing the JSON with your own compact summary of the facts and decisions still needed:
+    text: `When earlier conversation is no longer useful in full, you can shorten it yourself. If you choose to checkpoint before answering, make the checkpoint call first and wait for its result before writing the answer. Use one Bash call with exactly this form, replacing the JSON with your own compact summary of the facts and decisions still needed:
 
 cat <<'${delimiter}'
 {"keepRecentTurns":1,"summary":"Facts and decisions to carry forward"}

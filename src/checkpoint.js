@@ -52,14 +52,14 @@ function parseCheckpointCommand(exec) {
   return { request: { keepRecentTurns, keepRecentSteps, summary: normalizedSummary } }
 }
 
-function selectLargestBalancedRun(candidates) {
+function selectLargestBalancedRun(candidates, measure) {
   let largest = []
   let largestSize = 0
   let run = []
 
   const consider = () => {
     if (run.some(event => event.type === 'assistant/message')) {
-      const runSize = measureBalancedRange(run)
+      const runSize = measureBalancedRange(run, measure)
       if (runSize > largestSize) {
         largest = run
         largestSize = runSize
@@ -91,7 +91,7 @@ function originalPositions(events) {
   return { first, last }
 }
 
-function olderTurns(events, nodes, keepRecentTurns) {
+function olderTurns(events, nodes, keepRecentTurns, measure) {
   let startOfRetainedTurns
   let turns = 0
   for (let seq = events.length - 1; seq >= 0; seq--) {
@@ -117,7 +117,7 @@ function olderTurns(events, nodes, keepRecentTurns) {
     }
     candidates.push(event)
   }
-  return selectLargestBalancedRun(candidates)
+  return selectLargestBalancedRun(candidates, measure)
 }
 
 function isStepFoldableNotice(event) {
@@ -126,7 +126,7 @@ function isStepFoldableNotice(event) {
   return kind === 'freehand/checkpoint' || kind === 'freehand/meter'
 }
 
-function earlierSteps(events, nodes, keepRecentSteps) {
+function earlierSteps(events, nodes, keepRecentSteps, measure) {
   let turnStart
   let cutoff
   let steps = 0
@@ -155,16 +155,16 @@ function earlierSteps(events, nodes, keepRecentSteps) {
       candidates.push(null)
     }
   }
-  return selectLargestBalancedRun(candidates)
+  return selectLargestBalancedRun(candidates, measure)
 }
 
-function measureBalancedRange(events) {
+function measureBalancedRange(events, measure) {
   const calls = new Set()
   let size = 0
   for (const event of events) {
     const message = event.type === 'user/message' ? event.data : event.data.message
     if (!message) return 0
-    size += JSON.stringify(message.content).length
+    size += measure(event, message)
     if (message.role === 'assistant') {
       for (const block of message.content) {
         if (block.type === 'tool-call') {
@@ -177,6 +177,11 @@ function measureBalancedRange(events) {
     }
   }
   return calls.size === 0 ? size : 0
+}
+
+function estimateEvent(meter, session, event) {
+  const message = session.deriveEventMessage(event)
+  return message === null ? 0 : meter.estimateMessage(message)
 }
 
 function feedback(text) {
@@ -206,12 +211,20 @@ export function apply(ctx) {
     if (queued.has(session)) {
       return { kind: 'block', feedback: feedback('A context checkpoint is already queued. Submit at most one per step.') }
     }
+    const meter = ctx.tokenMeter
+    const measure = meter
+      ? event => estimateEvent(meter, session, event)
+      : (_, message) => JSON.stringify(message.content).length
     const { range, size: beforeSize } = request.keepRecentSteps === undefined
-      ? olderTurns(events, nodes, request.keepRecentTurns)
-      : earlierSteps(events, nodes, request.keepRecentSteps)
-    const content = feedback('Earlier conversation summarized by the assistant:\n\n' + request.summary)
-    const afterSize = JSON.stringify(content).length
-    // Ignore an existing checkpoint on its own, so repeated attempts cannot rewrite only the summary.
+      ? olderTurns(events, nodes, request.keepRecentTurns, measure)
+      : earlierSteps(events, nodes, request.keepRecentSteps, measure)
+    const summary = {
+      id: randomUUID(),
+      role: 'user',
+      source: { kind: 'freehand/checkpoint', form: 'notice', summary: 'Assistant shortened earlier context' },
+      content: feedback('Earlier conversation summarized by the assistant:\n\n' + request.summary),
+    }
+    const afterSize = meter ? meter.estimateMessage(summary) : JSON.stringify(summary.content).length
     if (range.length === 0 || beforeSize <= afterSize) {
       return { kind: 'block', feedback: feedback('No eligible older history can be shortened by this checkpoint. Keep fewer completed turns or steps, or use a shorter summary.') }
     }
@@ -220,13 +233,13 @@ export function apply(ctx) {
       generation,
       queuedAtSeq: session.seq,
       range,
-      content,
+      summary,
       ready: false,
       callId: exec.callId,
     })
     return {
       kind: 'accept',
-      content: feedback(`Context checkpoint queued for the next request (replacing ${range.length} messages, ${beforeSize} -> ${afterSize} chars).`),
+      content: feedback(`Context checkpoint queued for the next request (replacing ${range.length} messages, ${beforeSize} -> ${afterSize} ${meter ? 'estimated tokens' : 'chars'}).`),
       additionalContexts: decision.additionalContexts,
     }
   })
@@ -266,21 +279,14 @@ export function apply(ctx) {
     const index = nodes.indexOf(start)
     if (index < 0 || !shadowedSeqs.every((seq, offset) => nodes[index + offset] === seq)) return decision
 
-    const replacement = ['user/message', {
-      id: randomUUID(),
-      role: 'user',
-      source: { kind: 'freehand/checkpoint', form: 'notice', summary: 'Assistant shortened earlier context' },
-      content: checkpoint.content,
-    }, {
+    const replacement = ['user/message', checkpoint.summary, {
       surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
       sourceEventSeqs: [...shadowedSeqs, trigger],
     }]
     const meter = ctx.tokenMeter
     if (meter) {
-      const shadowedTokenCount = checkpoint.range.reduce((sum, event) => {
-        const message = session.deriveEventMessage(event)
-        return sum + (message === null ? 0 : meter.estimateMessage(message))
-      }, 0)
+      const shadowedTokenCount = checkpoint.range.reduce((sum, event) => sum + estimateEvent(meter, session, event), 0)
+      if (shadowedTokenCount <= meter.estimateMessage(checkpoint.summary)) return decision
       // The host's model-free shadow-price event must immediately precede its replacement.
       session.append([
         ['compaction/prune', { shadowedRange: { start, end }, shadowedSeqs, shadowedTokenCount }],

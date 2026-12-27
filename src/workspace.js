@@ -149,12 +149,13 @@ export function apply(ctx) {
   })
 
   // Support explicit `/<skill-name>` user gestures.
-  ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, messages, turn, step, signal }, next) => {
     const decision = await next()
-    if (decision.kind === 'reject' || signal?.aborted) return decision
+    if (decision.kind === 'reject' || signal?.aborted || decision.messages.length === 0) return decision
 
     const injections = []
-    const names = invokedSkillNames(messages)
+    const acceptedUserIds = new Set(decision.messages.filter(message => message.source.kind === 'user').map(message => message.id))
+    const names = invokedSkillNames((messages ?? []).filter(message => acceptedUserIds.has(message.id)))
     if (names.length > 0 && typeof ctx.skills.get === 'function') {
       let lookup
       try {
@@ -185,32 +186,29 @@ export function apply(ctx) {
       }
     }
 
-    if (injections.length === 0) return decision
-    return { ...decision, messages: [...decision.messages, ...injections] }
-  })
-
-  // Request hooks run after the loop decides to spend a model call. A meter must never make an empty step run.
-  ctx.on('agent/request', async ({ agent, turn, step, signal }, next) => {
-    const config = await next()
-    if (signal?.aborted || !ctx.tokenMeter) return config
+    // A model-facing notice must not turn an empty proposed step into a request.
     const { session } = agent
     const previous = lastMeter.get(session)
-    if (previous?.turn === turn && previous.step === step) return config
-    let current
-    try {
-      current = readPressure(ctx.tokenMeter.contextPressure(session))
-    } catch {
-      return config
+    if (ctx.tokenMeter && !signal?.aborted && !(previous && previous.turn === turn && previous.step === step)
+      && !decision.messages.some(message => message.source.kind === 'freehand/meter')) {
+      let current
+      try {
+        current = readPressure(ctx.tokenMeter.contextPressure(session))
+      } catch {
+        // Pressure is optional; failure to read it must not affect the step.
+      }
+      if (current && shouldEmitMeter(step, current, previous)) {
+        const text = formatContextMeter(current)
+        injections.push({
+          id: randomUUID(),
+          role: 'user',
+          source: { kind: 'freehand/meter', form: 'notice', summary: text },
+          content: [{ type: 'text', text }],
+        })
+        lastMeter.set(session, { ...current, turn, step })
+      }
     }
-    if (!current || !shouldEmitMeter(step, current, previous)) return config
-    const text = formatContextMeter(current)
-    session.append('user/message', {
-      id: randomUUID(),
-      role: 'user',
-      source: { kind: 'freehand/meter', form: 'notice', summary: text },
-      content: [{ type: 'text', text }],
-    }, { surfaceOp: 'append' })
-    lastMeter.set(session, { ...current, turn, step })
-    return config
+    if (injections.length === 0) return decision
+    return { ...decision, messages: [...decision.messages, ...injections] }
   })
 }

@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 
-import * as lifecyclePlugin from '../src/lifecycle.js'
 import * as toolsPlugin from '../src/tools.js'
 import * as workspacePlugin from '../src/workspace.js'
 import * as checkpointPlugin from '../src/checkpoint.js'
@@ -121,8 +120,7 @@ test('manifest exports match cordis.patch.yml plugin entries', async () => {
   const pkg = JSON.parse(readFileSync(resolve(rootDir, 'package.json'), 'utf8'))
   const patchText = readFileSync(resolve(rootDir, pkg.dsh.bundle.patch), 'utf8')
   const matches = [...patchText.matchAll(/name:\s*dsh-freehand\/([a-z0-9-]+)/g)].map(m => m[1])
-  assert.ok(matches.length >= 6)
-  assert.ok(matches.includes('lifecycle'))
+  assert.equal(matches.length, 5)
   assert.match(patchText, /dsh-compaction-tool-result-pruner/)
   assert.match(patchText, /dsh-command-compact/)
 
@@ -172,108 +170,6 @@ test('tools plugin installs a bash-only preset root without overriding setHosts'
   uninclude()
   assert.equal(installedRoot.get('bash'), undefined)
   assert.deepEqual(installedRoot.getAll(), [])
-})
-
-test('lifecycle plugin resets default preset and migrates blank sessions on disable without touching started sessions or shutdown', async () => {
-  const ACTIVE = 2
-  const DISPOSED = 4
-  let roster = [
-    { id: 'standard' },
-    { id: 'freehand' },
-  ]
-  const agentPresets = {
-    defaultId: 'freehand',
-    config: { default: 'standard' },
-    ctx: { fiber: { state: ACTIVE } },
-    async list() {
-      return roster
-    },
-    composedPreset(agentCtx) {
-      return agentCtx.preset
-    },
-    selected: [],
-    async select(agent, presetId) {
-      this.selected.push([agent.id, presetId])
-      agent.ctx.preset = presetId
-      return presetId
-    },
-  }
-  const blankAgent = { id: 'blank-1', ctx: { preset: 'freehand' }, session: { blank: true } }
-  const startedAgent = { id: 'started-1', ctx: { preset: 'freehand' }, session: { blank: false } }
-  const agents = {
-    list() {
-      return [blankAgent, startedAgent]
-    },
-    turnBoundaryOf(session) {
-      return session.blank
-        ? { openTurnStartSeq: null, lastTurn: 0 }
-        : { openTurnStartSeq: null, lastTurn: 2 }
-    },
-  }
-  const mutations = []
-  const settings = {
-    async mutate(ns, ops) {
-      mutations.push([ns, ops])
-      agentPresets.defaultId = 'standard'
-    },
-  }
-  const cleanups = []
-  const root = {
-    fiber: { state: ACTIVE },
-    get(service) {
-      if (service === 'agentPresets') return agentPresets
-      if (service === 'agents') return agents
-      if (service === 'settings') return settings
-      return undefined
-    },
-    logger: { warn() {} },
-  }
-  // Cordis 4.2 (DSH 0.3.x) exposes root via Symbol.for('cordis.root') and throws on string `ctx.root`
-  const cordis42Ctx = createMockContext({
-    [Symbol.for('cordis.root')]: root,
-    agentPresets,
-    agents,
-    get: root.get,
-    effect(fn) {
-      cleanups.push(fn())
-    },
-  })
-  Object.defineProperty(cordis42Ctx, 'root', {
-    get() {
-      throw new Error('cannot get property "root" without inject')
-    },
-  })
-  lifecyclePlugin.apply(cordis42Ctx)
-
-  // Live disable: preset disappears while Host stays ACTIVE
-  roster = [{ id: 'standard' }]
-  for (const dispose of cleanups) dispose()
-  await new Promise(resolveTimer => setTimeout(resolveTimer, 80))
-
-  assert.deepEqual(mutations, [['agent-preset-registry', [{ op: 'unset', path: ['selectedDefault'] }]]])
-  assert.deepEqual(agentPresets.selected, [['blank-1', 'standard']])
-  assert.equal(startedAgent.ctx.preset, 'freehand')
-
-  // Host shutdown: root fiber is no longer ACTIVE -> must NOT reset saved default
-  agentPresets.defaultId = 'freehand'
-  mutations.length = 0
-  const shutdownCleanups = []
-  const ctx2 = createMockContext({
-    [Symbol.for('cordis.root')]: root,
-    agentPresets,
-    agents,
-    get: root.get,
-    effect(fn) {
-      shutdownCleanups.push(fn())
-    },
-  })
-  lifecyclePlugin.apply(ctx2)
-  root.fiber.state = DISPOSED
-  for (const dispose of shutdownCleanups) dispose()
-  await new Promise(resolveTimer => setTimeout(resolveTimer, 80))
-
-  assert.equal(mutations.length, 0)
-  assert.equal(agentPresets.defaultId, 'freehand')
 })
 
 test('workspace plugin discovers model-invocable skills, refreshes on cwd change, and loads explicit /skill invocations', async () => {
@@ -862,35 +758,38 @@ test('calibrated preset omits progress-updates, keeps minimalist prompts, and al
   assert.doesNotMatch(prompt.text, /goal, progress, key decisions\/findings/)
 })
 
-test('workspace meter records only admitted requests and never duplicates a retry', async () => {
+test('workspace attaches the meter only to accepted nonempty inputs and never writes the session itself', async () => {
   let pressure = { pressureTokens: 32000, contextWindow: 128000 }
-  const ctx = createMockContext({ tokenMeter: { contextPressure: () => pressure } })
+  let skillReads = 0
+  const ctx = createMockContext({
+    tokenMeter: { contextPressure: () => pressure },
+    workingDirectory: { ensure: async () => '/project' },
+    skills: { async get() { skillReads++ } },
+  })
   workspacePlugin.apply(ctx)
   const session = createFakeSession()
   const agent = { session }
   const signal = new AbortController().signal
-  const config = { provider: 'mock', model: 'mock' }
-  const run = (turn, step) => ctx.dispatch('agent/request', { agent, turn, step, signal }, async () => config)
-
+  const user = { id: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '/hidden' }] }
+  const run = (turn, step, decision) => ctx.dispatch('agent/pre-step', { agent, messages: [user], turn, step, signal }, async () => decision)
   for (const step of [1, 2]) {
-    const decision = { kind: 'enter', messages: [] }
-    assert.equal(await ctx.dispatch('agent/pre-step', { agent, messages: [], step, signal }, async () => decision), decision)
+    const empty = { kind: 'enter', messages: [] }
+    assert.equal(await run(1, step, empty), empty)
   }
-  assert.equal(session.appended.length, 0)
-  assert.equal(await run(1, 1), config)
-  assert.equal(session.appended[0].data.content[0].text, '[Last request context: 32,000 / 128,000 tokens (25%)]')
-  pressure = { pressureTokens: 90000, contextWindow: 128000 }
-  await run(1, 1)
-  assert.equal(session.appended.length, 1)
+  const rejected = { kind: 'reject' }
+  assert.equal(await run(1, 1, rejected), rejected)
+  assert.equal(skillReads, 0)
+  const entered = { kind: 'enter', messages: [user] }
+  const first = await run(1, 1, entered)
+  assert.equal(first.messages.length, 2)
+  assert.equal(first.messages[1].content[0].text, '[Last request context: 32,000 / 128,000 tokens (25%)]')
+  assert.equal(await run(1, 1, entered), entered)
   pressure = { pressureTokens: 4500 }
-  await run(1, 2)
-  assert.equal(session.appended[1].data.content[0].text, '[Last request context: 4,500 tokens]')
+  const second = await run(1, 2, entered)
+  assert.equal(second.messages[1].content[0].text, '[Last request context: 4,500 tokens]')
   pressure = {}
-  await run(2, 1)
-  assert.equal(session.appended.length, 2)
-  pressure = { pressureTokens: 100000 }
-  await assert.rejects(ctx.dispatch('agent/request', { agent, turn: 3, step: 1, signal }, async () => { throw Error('rejected') }), /rejected/)
-  assert.equal(session.appended.length, 2)
+  assert.equal(await run(2, 1, entered), entered)
+  assert.equal(session.appended.length, 0)
 })
 
 test('workspace plugin declares tokenMeter optional and ignores filesystem paths in SKILL_GESTURE', async () => {
@@ -1039,63 +938,6 @@ test('checkpoint plugin folds freehand/meter notices in earlierSteps and uses bo
   assert.ok(readOffsets.at(-1) > 0)
 })
 
-test('lifecycle plugin falls back to next healthy preset when standard is missing or broken', async () => {
-  const ACTIVE = 2
-  const roster = [
-    { id: 'standard', broken: 'missing plugin' },
-    { id: 'minimal' },
-  ]
-  const agentPresets = {
-    defaultId: 'freehand',
-    config: { default: 'standard' },
-    async list() { return roster },
-    composedPreset(agentCtx) { return agentCtx.preset },
-    selected: [],
-    async select(agent, presetId) {
-      this.selected.push([agent.id, presetId])
-      agent.ctx.preset = presetId
-      return presetId
-    },
-  }
-  const blankAgent = { id: 'blank-2', ctx: { preset: 'freehand' }, session: { blank: true } }
-  const agents = {
-    list() { return [blankAgent] },
-    turnBoundaryOf() { return { openTurnStartSeq: null, lastTurn: 0 } },
-  }
-  const updates = []
-  const settings = {
-    async update(ns, patch) {
-      updates.push([ns, patch])
-      agentPresets.defaultId = patch.selectedDefault
-    },
-  }
-  const cleanups = []
-  const root = {
-    fiber: { state: ACTIVE },
-    get(service) {
-      if (service === 'agentPresets') return agentPresets
-      if (service === 'agents') return agents
-      if (service === 'settings') return settings
-      return undefined
-    },
-    logger: { warn() {} },
-  }
-  const ctx = createMockContext({
-    [Symbol.for('cordis.root')]: root,
-    agentPresets,
-    agents,
-    get: root.get,
-    effect(fn) { cleanups.push(fn()) },
-  })
-  lifecyclePlugin.apply(ctx)
-
-  for (const dispose of cleanups) dispose()
-  await new Promise(resolveTimer => setTimeout(resolveTimer, 80))
-
-  assert.deepEqual(updates, [['agent-preset-registry', { selectedDefault: 'minimal' }]])
-  assert.deepEqual(agentPresets.selected, [['blank-2', 'minimal']])
-})
-
 test('workspace meter throttles in-turn updates and emits on turn start, pressure jumps and drops', async () => {
   let pressure
   const ctx = createMockContext({ tokenMeter: { contextPressure: () => pressure } })
@@ -1104,9 +946,9 @@ test('workspace meter throttles in-turn updates and emits on turn start, pressur
   const agent = { session }
   const run = async (turn, step, tokens, expected) => {
     pressure = { pressureTokens: tokens, contextWindow: 100_000 }
-    const before = session.appended.length
-    await ctx.dispatch('agent/request', { agent, turn, step }, async () => ({}))
-    assert.equal(session.appended.length - before, expected)
+    const user = { source: { kind: 'user' }, content: [] }
+    const decision = await ctx.dispatch('agent/pre-step', { agent, turn, step }, async () => ({ kind: 'enter', messages: [user] }))
+    assert.equal(decision.messages.length - 1, expected)
   }
   await run(1, 2, 2_500, 0)
   await run(2, 1, 3_000, 1)
@@ -1119,7 +961,7 @@ test('workspace meter throttles in-turn updates and emits on turn start, pressur
 })
 
 test('checkpoint reuses the position of native-pruned results and records their shadow price', async () => {
-  const ctx = createMockContext({ tokenMeter: { estimateMessage: message => message.content.length * 10 } })
+  const ctx = createMockContext({ tokenMeter: { estimateMessage: message => message.role === 'tool' ? 100 : 10 } })
   checkpointPlugin.apply(ctx)
   const userMessage = text => ({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
   const assistantCall = id => ({ role: 'assistant', content: [{ type: 'tool-call', id }] })
@@ -1151,7 +993,7 @@ test('checkpoint reuses the position of native-pruned results and records their 
   await ctx.dispatch('agent/pre-step', { agent, signal }, async () => ({ kind: 'enter', messages: [] }))
   const [price, summary] = session.appended.slice(-2)
   assert.equal(price.type, 'compaction/prune')
-  assert.deepEqual(price.data, { shadowedRange: { start: 1, end: old.seq }, shadowedSeqs: [1, 2, old.seq], shadowedTokenCount: 30 })
+  assert.deepEqual(price.data, { shadowedRange: { start: 1, end: old.seq }, shadowedSeqs: [1, 2, old.seq], shadowedTokenCount: 120 })
   assert.deepEqual(summary.meta.sourceEventSeqs, [1, 2, old.seq, result.seq])
   assert.deepEqual(session.surface.nodes, [summary.seq, 5, 7, result.seq])
 })

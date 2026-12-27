@@ -1,6 +1,6 @@
 {
   "name": "dsh-freehand",
-  "version": "2026.12.26",
+  "version": "2026.12.27",
   "type": "module",
   "description": "A Bash-only coding preset with workspace skills and context checkpoints for DeepSeek Harness.",
   "license": "MIT",
@@ -16,11 +16,10 @@
     "freehand"
   ],
   "engines": {
-    "dsh": "^0.4.0-alpha.2",
-    "node": ">=24.9.0"
+    "dsh": ">=0.4.0-rc.1",
+    "node": "^24.22.3 || >=26.13.1"
   },
   "exports": {
-    "./lifecycle": "./src/lifecycle.js",
     "./tools": "./src/tools.js",
     "./workspace": "./src/workspace.js",
     "./overflow": "./src/overflow.js",
@@ -28,7 +27,6 @@
     "./image": "./src/image.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
-    "./lifecycle/locale/*.json": "./locale/lifecycle/*.json",
     "./package.json": "./package.json"
   },
   "files": [
@@ -44,7 +42,7 @@
     }
   },
   "scripts": {
-    "check": "node --check src/bash-call.js && node --check src/lifecycle.js && node --check src/tools.js && node --check src/workspace.js && node --check src/overflow.js && node --check src/checkpoint.js && node --check src/image.js && node --check tests/freehand.test.js",
+    "check": "node --check src/bash-call.js && node --check src/tools.js && node --check src/workspace.js && node --check src/overflow.js && node --check src/checkpoint.js && node --check src/image.js && node --check tests/freehand.test.js",
     "test": "node --test tests/*.test.js"
   }
 }

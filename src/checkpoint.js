@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { isBashCall } from './bash-call.js'
 
 export const name = 'freehand-checkpoint'
-export const inject = ['systemPrompt']
+export const inject = { systemPrompt: { required: true }, tokenMeter: { required: false } }
 
 const delimiter = 'DSH_CONTEXT_CHECKPOINT'
 const opening = `cat <<'${delimiter}'\n`
@@ -10,7 +11,7 @@ const maxSummaryLength = 8000
 
 function parseCheckpointCommand(exec) {
   const command = exec.arguments?.command
-  if (exec.name !== 'bash' || !exec.agent || exec.parent || typeof command !== 'string') return null
+  if (!isBashCall(exec) || !exec.agent || exec.parent || typeof command !== 'string') return null
   const trimmed = command.trim()
   if (!trimmed.startsWith(opening)) return null
   const body = trimmed.slice(opening.length)
@@ -78,8 +79,19 @@ function selectLargestBalancedRun(candidates) {
   return { range: largest, size: largestSize }
 }
 
-async function olderTurns(session, keepRecentTurns) {
-  const events = await session.readEvents()
+// Replacement nodes occupy their shadowed range's original positions, not their append positions.
+function originalPositions(events) {
+  const first = []
+  const last = []
+  for (const event of events) {
+    const { seq, surfaceOp } = event
+    first[seq] = surfaceOp?.op === 'replace' ? first[surfaceOp.startSeq] : seq
+    last[seq] = surfaceOp?.op === 'replace' ? last[surfaceOp.endSeq] : seq
+  }
+  return { first, last }
+}
+
+function olderTurns(events, nodes, keepRecentTurns) {
   let startOfRetainedTurns
   let turns = 0
   for (let seq = events.length - 1; seq >= 0; seq--) {
@@ -94,11 +106,11 @@ async function olderTurns(session, keepRecentTurns) {
 
   // Never shadow system/message or developer/message nodes; split around them if present.
   const candidates = []
-  for (const seq of session.surface.nodes) {
+  const { last } = originalPositions(events)
+  for (const seq of nodes) {
     const event = events[seq]
-    if (!event) return { range: [], size: 0 }
-    // Earlier checkpoint events can have a newer sequence than their visible position.
-    if (seq >= startOfRetainedTurns && event.data?.source?.kind !== 'freehand/checkpoint') break
+    if (!event || last[seq] === undefined) return { range: [], size: 0 }
+    if (last[seq] >= startOfRetainedTurns) break
     if (event.type === 'system/message' || event.type === 'developer/message') {
       candidates.push(null)
       continue
@@ -114,8 +126,7 @@ function isStepFoldableNotice(event) {
   return kind === 'freehand/checkpoint' || kind === 'freehand/meter'
 }
 
-async function earlierSteps(session, keepRecentSteps) {
-  const events = await session.readEvents()
+function earlierSteps(events, nodes, keepRecentSteps) {
   let turnStart
   let cutoff
   let steps = 0
@@ -129,21 +140,15 @@ async function earlierSteps(session, keepRecentSteps) {
   }
   if (turnStart === undefined || cutoff === undefined) return { range: [], size: 0 }
 
-  // Human prompts, steering, and workspace instructions stay hard boundaries; earlier checkpoints may roll up with steps.
-  // Track visible position in surface.nodes so prior checkpoints (whose seq may be >= cutoff) still roll up.
+  // Human prompts, steering, and workspace instructions stay hard boundaries.
+  const { first, last } = originalPositions(events)
   const candidates = []
-  let inTurn = false
-  for (const seq of session.surface.nodes) {
+  for (const seq of nodes) {
     const event = events[seq]
-    if (!event) return { range: [], size: 0 }
+    if (!event || first[seq] === undefined || last[seq] === undefined) return { range: [], size: 0 }
+    if (first[seq] <= turnStart) continue
+    if (last[seq] >= cutoff) break
     const isNotice = isStepFoldableNotice(event)
-    if (!isNotice) {
-      if (seq <= turnStart) continue
-      if (seq >= cutoff) break
-      inTurn = true
-    } else if (!inTurn) {
-      continue
-    }
     if (event.type === 'assistant/message' || event.type === 'tool/result' || isNotice) {
       candidates.push(event)
     } else {
@@ -194,13 +199,16 @@ export function apply(ctx) {
 
     const { request } = parsed
     const { session } = exec.agent
+    const generation = session.surface.replaceGeneration
+    const nodes = [...session.surface.nodes]
+    const events = await session.readEvents()
+    if (exec.signal.aborted || session.surface.replaceGeneration !== generation) return decision
     if (queued.has(session)) {
       return { kind: 'block', feedback: feedback('A context checkpoint is already queued. Submit at most one per step.') }
     }
-
     const { range, size: beforeSize } = request.keepRecentSteps === undefined
-      ? await olderTurns(session, request.keepRecentTurns)
-      : await earlierSteps(session, request.keepRecentSteps)
+      ? olderTurns(events, nodes, request.keepRecentTurns)
+      : earlierSteps(events, nodes, request.keepRecentSteps)
     const content = feedback('Earlier conversation summarized by the assistant:\n\n' + request.summary)
     const afterSize = JSON.stringify(content).length
     // Ignore an existing checkpoint on its own, so repeated attempts cannot rewrite only the summary.
@@ -209,9 +217,9 @@ export function apply(ctx) {
     }
     queued.set(session, {
       token: exec.token,
-      generation: session.surface.replaceGeneration,
-      queuedAtSeq: typeof session.seq === 'number' ? session.seq : 0,
-      range: range.map(event => event.seq),
+      generation,
+      queuedAtSeq: session.seq,
+      range,
       content,
       ready: false,
       callId: exec.callId,
@@ -249,20 +257,38 @@ export function apply(ctx) {
         break
       }
     }
-    if (trigger === undefined) return decision
+    if (trigger === undefined || signal.aborted || session.surface.replaceGeneration !== checkpoint.generation) return decision
 
-    const sourceEventSeqs = checkpoint.range.includes(trigger)
-      ? checkpoint.range
-      : [...checkpoint.range, trigger]
-    session.append('user/message', {
+    const shadowedSeqs = checkpoint.range.map(event => event.seq)
+    const start = shadowedSeqs[0]
+    const end = shadowedSeqs.at(-1)
+    const nodes = session.surface.nodes
+    const index = nodes.indexOf(start)
+    if (index < 0 || !shadowedSeqs.every((seq, offset) => nodes[index + offset] === seq)) return decision
+
+    const replacement = ['user/message', {
       id: randomUUID(),
       role: 'user',
       source: { kind: 'freehand/checkpoint', form: 'notice', summary: 'Assistant shortened earlier context' },
       content: checkpoint.content,
     }, {
-      surfaceOp: { op: 'replace', startSeq: checkpoint.range[0], endSeq: checkpoint.range.at(-1) },
-      sourceEventSeqs,
-    })
+      surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
+      sourceEventSeqs: [...shadowedSeqs, trigger],
+    }]
+    const meter = ctx.tokenMeter
+    if (meter) {
+      const shadowedTokenCount = checkpoint.range.reduce((sum, event) => {
+        const message = session.deriveEventMessage(event)
+        return sum + (message === null ? 0 : meter.estimateMessage(message))
+      }, 0)
+      // The host's model-free shadow-price event must immediately precede its replacement.
+      session.append([
+        ['compaction/prune', { shadowedRange: { start, end }, shadowedSeqs, shadowedTokenCount }],
+        replacement,
+      ])
+    } else {
+      session.append(...replacement)
+    }
     return decision
   })
 

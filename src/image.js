@@ -1,7 +1,8 @@
 import { createReadStream } from 'node:fs'
+import { isBashCall } from './bash-call.js'
 
 export const name = 'freehand-image'
-export const inject = ['attachments', 'systemPrompt']
+export const inject = { attachments: { required: true }, systemPrompt: { required: true }, llm: { required: false } }
 
 const imageArg = `(?:'[^'\\r\\n]+'|"[^"\\r\\n]+"|[^\\s'"#;&|<>\`$\\\\]+)`
 const commandPattern = new RegExp(
@@ -9,10 +10,6 @@ const commandPattern = new RegExp(
 )
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/
 const DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024
-
-function block(text) {
-  return { kind: 'block', feedback: [{ type: 'text', text }] }
-}
 
 function detectImageMime(base64Data) {
   if (!base64Data || base64Data.length % 4 === 1 || !base64Pattern.test(base64Data)) return null
@@ -47,7 +44,7 @@ async function readBase64Output(stdout, maxImageBytes, signal) {
     return { ok: true, data: stdout.text.replace(/\s+/g, '') }
   }
   if (!stdout.spillPath) {
-    return { ok: false, reason: 'The image exceeded the Bash output limit. Make a smaller copy and try again.' }
+    return { ok: false, reason: 'Bash truncated the image and has no full output file. Resize the image on the execution host and try again.' }
   }
   try {
     let raw = ''
@@ -67,7 +64,7 @@ async function readBase64Output(stdout, maxImageBytes, signal) {
 export function apply(ctx) {
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const command = exec.arguments?.command
-    if (exec.name !== 'bash' || !exec.agent || exec.parent || typeof command !== 'string' || result.isError) {
+    if (!isBashCall(exec) || !exec.agent || exec.parent || typeof command !== 'string' || result.isError) {
       return next()
     }
     const declaredMediaType = commandPattern.exec(command.trim())?.[1]
@@ -78,7 +75,24 @@ export function apply(ctx) {
       return decision
     }
 
-    const maxImageBytes = ctx.attachments.imageLimits?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES
+    const block = text => ({ kind: 'block', feedback: [{ type: 'text', text }], additionalContexts: decision.additionalContexts })
+    const routed = exec.agent.session?.requestHeader?.()?.config ?? exec.agent.options
+    if (ctx.llm && routed?.provider && routed.model) {
+      let model
+      try {
+        model = await ctx.llm.resolveModelInfo(routed.provider, routed.model, exec.signal)
+      } catch (error) {
+        exec.signal.throwIfAborted()
+        const message = error instanceof Error ? error.message : String(error)
+        return block('Could not verify current model image support: ' + message)
+      }
+      if (!model.inputModalities?.includes('image')) {
+        return block('The current model does not declare image input. Switch to a model that supports images.')
+      }
+    }
+
+    const limits = ctx.attachments.imageLimits
+    const maxImageBytes = Math.min(limits?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES, limits?.maxMessageImageBytes ?? Infinity)
     const output = await readBase64Output(result.value.stdout, maxImageBytes, exec.signal)
     if (!output.ok) return block(output.reason)
 

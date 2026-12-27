@@ -87,7 +87,11 @@ function createFakeSession(initialEvents = []) {
     async readEvents(fromSeq = 0, toSeqExclusive = events.length) {
       return events.slice(fromSeq, toSeqExclusive)
     },
+    deriveEventMessage(event) {
+      return event.type === 'user/message' ? event.data : event.data.message
+    },
     append(type, data, meta) {
+      if (Array.isArray(type)) return type.map(input => session.append(...input))
       const seq = events.length
       const full = { seq, type, data, meta, surfaceOp: meta?.surfaceOp ?? 'append' }
       events.push(full)
@@ -99,7 +103,11 @@ function createFakeSession(initialEvents = []) {
         if (startIdx >= 0 && endIdx >= startIdx) {
           surface.nodes.splice(startIdx, endIdx - startIdx + 1, seq)
           surface.replaceGeneration++
+        } else {
+          throw new Error('invalid test replacement range')
         }
+      } else if (['user/message', 'assistant/message', 'tool/result'].includes(type)) {
+        surface.nodes.push(seq)
       }
       return full
     },
@@ -319,6 +327,8 @@ test('workspace plugin discovers model-invocable skills, refreshes on cwd change
   await assemble()
   assert.equal(snapshotCalls, 3)
   assert.match(assembly.contexts[0].text, /Alpha in .*workspace-b/)
+  assert.equal(ctx.contexts[0].text({ session }), assembly.contexts[0].text)
+  assert.equal(ctx.contexts[0].text({ session: createFakeSession() }), '')
 
   // Explicit /hidden in user prompt loads user-invocable skill (even when disable-model-invocation)
   const userMessages = [{
@@ -357,7 +367,7 @@ test('workspace plugin handles skill discovery failure gracefully', async () => 
     agent: { session }, session, signal: new AbortController().signal,
   }, async () => assembly)
   assert.equal(ctx.warnings.length, 1)
-  assert.equal(assembly.contexts[0].text, '')
+  assert.equal(ctx.contexts[0].text({ session }), '')
 })
 
 test('checkpoint plugin replaces older turns without shadowing mid-session system/developer messages and reports malformed payloads', async () => {
@@ -727,7 +737,7 @@ test('image plugin validates magic bytes, normalizes MIME type, supports double 
     async () => ({ kind: 'accept' }),
   )
   assert.equal(truncated.kind, 'block')
-  assert.match(truncated.feedback[0].text, /exceeded/i)
+  assert.match(truncated.feedback[0].text, /truncated.*no full output file/i)
 
   // Truncated output WITH spillPath reads full base64 from disk and admits the image
   const spillDir = mkdtempSync(join(tmpdir(), 'dsh-freehand-img-'))
@@ -852,75 +862,35 @@ test('calibrated preset omits progress-updates, keeps minimalist prompts, and al
   assert.doesNotMatch(prompt.text, /goal, progress, key decisions\/findings/)
 })
 
-test('workspace plugin appends a read-only 1-line native context meter when pressure is available and omits it otherwise', async () => {
+test('workspace meter records only admitted requests and never duplicates a retry', async () => {
   let pressure = { pressureTokens: 32000, contextWindow: 128000 }
-  const ctx = createMockContext({
-    workingDirectory: { async ensure() { return '/tmp/ws' } },
-    skills: { async snapshot() { return { skills: [] } } },
-    tokenMeter: {
-      contextPressure() {
-        return pressure
-      },
-    },
-  })
+  const ctx = createMockContext({ tokenMeter: { contextPressure: () => pressure } })
   workspacePlugin.apply(ctx)
-
   const session = createFakeSession()
   const agent = { session }
   const signal = new AbortController().signal
-  const userMsg = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }]
+  const config = { provider: 'mock', model: 'mock' }
+  const run = (turn, step) => ctx.dispatch('agent/request', { agent, turn, step, signal }, async () => config)
 
-  // Tokens + context window
-  const withWindow = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, messages: userMsg, step: 1, signal },
-    async () => ({ kind: 'enter', messages: userMsg }),
-  )
-  assert.equal(withWindow.messages.length, 2)
-  assert.equal(withWindow.messages[1].source.kind, 'freehand/meter')
-  assert.equal(withWindow.messages[1].content[0].text, '[Context: 32,000 / 128,000 tokens (25%)]')
-
-  // Tokens without context window (on subsequent step with empty incoming messages)
-  pressure = { pressureTokens: 4500 }
-  const tokensOnly = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, messages: [], step: 2, signal },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  assert.equal(tokensOnly.messages.length, 1)
-  assert.equal(tokensOnly.messages[0].content[0].text, '[Context: 4,500 tokens]')
-
-  // Empty first-step wake must not inject meter
-  pressure = { pressureTokens: 32000, contextWindow: 128000 }
-  const emptyWake = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, messages: [], step: 1, signal },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  assert.equal(emptyWake.messages.length, 0)
-
-  // Missing or zero pressureTokens omits meter
-  pressure = {}
-  const absent = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, messages: userMsg, step: 1, signal },
-    async () => ({ kind: 'enter', messages: userMsg }),
-  )
-  assert.equal(absent.messages.length, 1)
-
-  // Does not duplicate meter if decision.messages already contains one
-  pressure = { pressureTokens: 32000, contextWindow: 128000 }
-  const existingMeter = {
-    role: 'user',
-    source: { kind: 'freehand/meter', form: 'notice', summary: '[Context: 32,000 / 128,000 tokens (25%)]' },
-    content: [{ type: 'text', text: '[Context: 32,000 / 128,000 tokens (25%)]' }],
+  for (const step of [1, 2]) {
+    const decision = { kind: 'enter', messages: [] }
+    assert.equal(await ctx.dispatch('agent/pre-step', { agent, messages: [], step, signal }, async () => decision), decision)
   }
-  const noDup = await ctx.dispatch(
-    'agent/pre-step',
-    { agent, messages: userMsg, step: 2, signal },
-    async () => ({ kind: 'enter', messages: [...userMsg, existingMeter] }),
-  )
-  assert.equal(noDup.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
+  assert.equal(session.appended.length, 0)
+  assert.equal(await run(1, 1), config)
+  assert.equal(session.appended[0].data.content[0].text, '[Last request context: 32,000 / 128,000 tokens (25%)]')
+  pressure = { pressureTokens: 90000, contextWindow: 128000 }
+  await run(1, 1)
+  assert.equal(session.appended.length, 1)
+  pressure = { pressureTokens: 4500 }
+  await run(1, 2)
+  assert.equal(session.appended[1].data.content[0].text, '[Last request context: 4,500 tokens]')
+  pressure = {}
+  await run(2, 1)
+  assert.equal(session.appended.length, 2)
+  pressure = { pressureTokens: 100000 }
+  await assert.rejects(ctx.dispatch('agent/request', { agent, turn: 3, step: 1, signal }, async () => { throw Error('rejected') }), /rejected/)
+  assert.equal(session.appended.length, 2)
 })
 
 test('workspace plugin declares tokenMeter optional and ignores filesystem paths in SKILL_GESTURE', async () => {
@@ -1126,62 +1096,121 @@ test('lifecycle plugin falls back to next healthy preset when standard is missin
   assert.deepEqual(agentPresets.selected, [['blank-2', 'minimal']])
 })
 
-test('workspace plugin throttles in-turn context meter and emits on turn start, pressure jumps, high pressure, and drops', async () => {
-  let pressure = { pressureTokens: 2_500, contextWindow: 100_000 }
+test('workspace meter throttles in-turn updates and emits on turn start, pressure jumps and drops', async () => {
+  let pressure
+  const ctx = createMockContext({ tokenMeter: { contextPressure: () => pressure } })
+  workspacePlugin.apply(ctx)
+  const session = createFakeSession()
+  const agent = { session }
+  const run = async (turn, step, tokens, expected) => {
+    pressure = { pressureTokens: tokens, contextWindow: 100_000 }
+    const before = session.appended.length
+    await ctx.dispatch('agent/request', { agent, turn, step }, async () => ({}))
+    assert.equal(session.appended.length - before, expected)
+  }
+  await run(1, 2, 2_500, 0)
+  await run(2, 1, 3_000, 1)
+  await run(2, 2, 8_000, 0)
+  await run(2, 3, 14_000, 1)
+  await run(2, 4, 52_000, 1)
+  await run(2, 5, 55_000, 0)
+  await run(2, 6, 58_000, 1)
+  await run(2, 7, 20_000, 1)
+})
+
+test('checkpoint reuses the position of native-pruned results and records their shadow price', async () => {
+  const ctx = createMockContext({ tokenMeter: { estimateMessage: message => message.content.length * 10 } })
+  checkpointPlugin.apply(ctx)
+  const userMessage = text => ({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+  const assistantCall = id => ({ role: 'assistant', content: [{ type: 'tool-call', id }] })
+  const toolMessage = (id, text) => ({ role: 'tool', toolCallId: id, content: [{ type: 'text', text }] })
+  const session = createFakeSession([
+    { type: 'turn/start' },
+    { type: 'user/message', data: userMessage('first turn') },
+    { type: 'assistant/message', data: { message: assistantCall('old') } },
+    { type: 'tool/result', data: { message: toolMessage('old', 'x'.repeat(1000)) } },
+    { type: 'turn/start' },
+    { type: 'user/message', data: userMessage('new turn') },
+    { type: 'step/start' },
+    { type: 'assistant/message', data: { message: assistantCall('checkpoint') } },
+  ])
+  const old = session.append('tool/result', { message: toolMessage('old', 'x'.repeat(500)) }, {
+    surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 }, sourceEventSeqs: [3],
+  })
+  const agent = { session }
+  const signal = new AbortController().signal
+  const exec = {
+    agent, signal, token: Symbol(), callId: 'checkpoint', name: 'remote_bash',
+    definition: { name: 'remote_bash', origin: { name: 'bash' } },
+    arguments: { command: `cat <<'DSH_CONTEXT_CHECKPOINT'\n{"keepRecentTurns":0,"summary":"Done"}\nDSH_CONTEXT_CHECKPOINT` },
+  }
+  const decision = await ctx.dispatch('tools/post-execute', exec, { value: { kind: 'foreground', exitCode: 0 } }, async () => ({ kind: 'accept' }))
+  assert.match(decision.content[0].text, /checkpoint queued/)
+  await ctx.emit('tools/result', exec, { isError: false })
+  const result = session.push({ type: 'tool/result', data: { message: toolMessage('checkpoint', 'queued') } })
+  await ctx.dispatch('agent/pre-step', { agent, signal }, async () => ({ kind: 'enter', messages: [] }))
+  const [price, summary] = session.appended.slice(-2)
+  assert.equal(price.type, 'compaction/prune')
+  assert.deepEqual(price.data, { shadowedRange: { start: 1, end: old.seq }, shadowedSeqs: [1, 2, old.seq], shadowedTokenCount: 30 })
+  assert.deepEqual(summary.meta.sourceEventSeqs, [1, 2, old.seq, result.seq])
+  assert.deepEqual(session.surface.nodes, [summary.seq, 5, 7, result.seq])
+})
+
+test('image marker recognizes a host-prefixed Bash tool and refuses text-only models before admission', async () => {
+  let modalities = ['text']
+  let saves = 0
+  const config = { provider: 'mock', model: 'current' }
   const ctx = createMockContext({
-    systemPrompt: { context() {} },
-    workingDirectory: { async ensure() { return '/tmp' } },
-    skills: { async snapshot() { return { skills: [] } } },
-    tokenMeter: { contextPressure() { return pressure } },
+    llm: { async resolveModelInfo(provider, model) {
+      assert.deepEqual({ provider, model }, config)
+      return { inputModalities: modalities }
+    } },
+    attachments: { async admitPromptContent(content) { saves++; return content } },
+  })
+  imagePlugin.apply(ctx)
+  const exec = {
+    name: 'remote_bash', definition: { name: 'remote_bash', origin: { name: 'bash' } },
+    agent: { session: { requestHeader: () => ({ config }) } }, signal: new AbortController().signal,
+    arguments: { command: "base64 < 'chart.png' # DSH_VIEW_IMAGE image/png" },
+  }
+  const additionalContexts = [{ id: 'policy' }]
+  const run = () => ctx.dispatch('tools/post-execute', exec, {
+    value: { kind: 'foreground', exitCode: 0, stdout: { text: SAMPLE_PNG_BASE64 } },
+  }, async () => ({ kind: 'accept', additionalContexts }))
+  assert.match((await run()).feedback[0].text, /does not declare image input/)
+  assert.equal(saves, 0)
+  modalities = ['text', 'image']
+  const accepted = await run()
+  assert.equal(accepted.content[0].type, 'image')
+  assert.equal(accepted.additionalContexts, additionalContexts)
+  assert.equal(saves, 1)
+})
+
+test('workspace resolves catalog and explicit skills against the only selected execution host', async () => {
+  const invocation = { modelInvocable: true, userInvocable: true }
+  const local = { name: 'local', path: '/local/SKILL.md', resourceBase: { kind: 'directory', path: '/local' }, invocation }
+  const remote = { name: 'remote', path: '/repo/SKILL.md', resourceBase: { kind: 'directory', path: '/repo', host: 'server' }, invocation }
+  const assertLookup = ({ cwd, host, hostIsOnlyMachine }) => assert.deepEqual({ cwd, host, hostIsOnlyMachine }, { cwd: '/repo', host: 'server', hostIsOnlyMachine: true })
+  const ctx = createMockContext({
+    get: key => key === 'execHostPolicy' ? { canSwitchHosts: () => false } : undefined,
+    workingDirectory: {
+      host: () => ({ id: 'server', cwd: '/repo' }),
+      ensure: () => assert.fail('the sole host provides the cwd'),
+    },
+    skills: {
+      async snapshot(lookup) { assertLookup(lookup); return { skills: [local, remote] } },
+      async get(name, lookup) { assertLookup(lookup); return [local, remote].find(skill => skill.name === name) },
+    },
   })
   workspacePlugin.apply(ctx)
-
-  const agent = { session: { id: 'sess-throttle' } }
-  const runStep = (step, hasUserMsg = true) => ctx.dispatch(
-    'agent/pre-step',
-    { agent, messages: [], step, signal: undefined },
-    async () => ({
-      kind: 'continue',
-      messages: hasUserMsg ? [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }] : [],
-    }),
-  )
-
-  // Turn 1 step 2 at 2.5% (below 50%, no prior meter): suppressed
-  let res = await runStep(2, false)
-  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 0)
-
-  // Turn 2 step 1 at 3%: emitted (per-turn baseline)
-  pressure = { pressureTokens: 3_000, contextWindow: 100_000 }
-  res = await runStep(1, true)
-  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
-
-  // Turn 2 step 2 at 8% (+5% < 10% below 50%): suppressed
-  pressure = { pressureTokens: 8_000, contextWindow: 100_000 }
-  res = await runStep(2, false)
-  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 0)
-
-  // Turn 2 step 3 at 14% (+11% >= 10%): emitted
-  pressure = { pressureTokens: 14_000, contextWindow: 100_000 }
-  res = await runStep(3, false)
-  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
-
-  // Turn 2 step 4 at 52% (>= 50%): emitted
-  pressure = { pressureTokens: 52_000, contextWindow: 100_000 }
-  res = await runStep(4, false)
-  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
-
-  // Turn 2 step 5 at 55% (+3% < 5% at high pressure): suppressed
-  pressure = { pressureTokens: 55_000, contextWindow: 100_000 }
-  res = await runStep(5, false)
-  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 0)
-
-  // Turn 2 step 6 at 58% (+6% >= 5% at high pressure): emitted
-  pressure = { pressureTokens: 58_000, contextWindow: 100_000 }
-  res = await runStep(6, false)
-  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
-
-  // Turn 2 step 7 after checkpoint drop to 20% (-38% >= 15%): emitted
-  pressure = { pressureTokens: 20_000, contextWindow: 100_000 }
-  res = await runStep(7, false)
-  assert.equal(res.messages.filter(m => m?.source?.kind === 'freehand/meter').length, 1)
+  const session = createFakeSession()
+  const agent = { session }
+  const context = { agent, session }
+  const assembly = { contexts: [{ name: 'freehand:skills', text: '' }] }
+  await ctx.dispatch('system-prompt/assemble', assembly, context, async () => assembly)
+  assert.match(ctx.contexts[0].text(context), /remote:/)
+  assert.doesNotMatch(ctx.contexts[0].text(context), /local:/)
+  const messages = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '/local /remote' }] }]
+  const result = await ctx.dispatch('agent/pre-step', { agent, messages }, async () => ({ kind: 'enter', messages }))
+  assert.deepEqual(result.messages.slice(1).map(m => m.source.name), ['remote'])
 })

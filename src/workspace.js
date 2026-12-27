@@ -10,13 +10,37 @@ export const inject = {
 
 const SKILL_GESTURE = /(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g
 
-function skillCatalog(skills) {
+async function skillLookup(ctx, agent, signal) {
+  const host = ctx.workingDirectory.host?.(agent.session)
+  const policy = ctx.get?.('execHostPolicy')
+  const canSwitch = policy?.canSwitchHosts(agent.session)
+  return {
+    cwd: host?.cwd ?? await ctx.workingDirectory.ensure(agent, signal),
+    host: host?.id,
+    hostIsOnlyMachine: host !== undefined && canSwitch === false,
+    localAlias: canSwitch ? policy.localAlias : undefined,
+    scope: agent,
+    signal,
+  }
+}
+
+function usableSkill(skill, lookup) {
+  return !lookup.hostIsOnlyMachine || skill.resourceBase?.kind !== 'directory'
+    || skill.resourceBase.host === lookup.host
+}
+
+function skillLocation(skill, lookup, path) {
+  const host = lookup.localAlias && (skill.resourceBase?.host ?? lookup.localAlias)
+  return host ? `${path} on execution host ${host}` : path
+}
+
+function skillCatalog(skills, lookup) {
   const rows = skills
-    .filter(skill => skill.invocation.modelInvocable && skill.path)
+    .filter(skill => skill.invocation.modelInvocable && skill.path && usableSkill(skill, lookup))
     .map(skill => {
       const skillName = String(skill.name ?? '').replace(/\s+/g, ' ').trim()
       const description = String(skill.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 500)
-      return `- ${skillName}: ${description} (${JSON.stringify(skill.path)})`
+      return `- ${skillName}: ${description} (${skillLocation(skill, lookup, JSON.stringify(skill.path))})`
     })
   return rows.length === 0
     ? ''
@@ -38,12 +62,12 @@ function invokedSkillNames(messages) {
   return names
 }
 
-function renderInvokedSkill(skill) {
+function renderInvokedSkill(skill, lookup) {
   const lines = [`<skill name="${skill.name}">`]
   if (skill.resourceBase?.kind === 'directory' && skill.resourceBase.path) {
-    lines.push(`Base directory: ${skill.resourceBase.path}`)
+    lines.push(`Base directory: ${skillLocation(skill, lookup, skill.resourceBase.path)}`)
   } else if (skill.path) {
-    lines.push(`Skill file: ${skill.path}`)
+    lines.push(`Skill file: ${skillLocation(skill, lookup, skill.path)}`)
   }
   lines.push('', String(skill.content ?? '').trim(), '</skill>')
   return lines.join('\n')
@@ -85,18 +109,19 @@ function formatContextMeter(current) {
   const formattedTokens = Math.round(current.tokens).toLocaleString('en-US')
   if (current.windowSize !== null) {
     const pct = Math.round(current.ratio * 100)
-    return `[Context: ${formattedTokens} / ${Math.round(current.windowSize).toLocaleString('en-US')} tokens (${pct}%)]`
+    return `[Last request context: ${formattedTokens} / ${Math.round(current.windowSize).toLocaleString('en-US')} tokens (${pct}%)]`
   }
-  return `[Context: ${formattedTokens} tokens]`
+  return `[Last request context: ${formattedTokens} tokens]`
 }
 
 export function apply(ctx) {
   const lastMeter = new WeakMap()
+  const catalogs = new WeakMap()
   const discoverSkills = async (agent, signal) => {
     try {
-      const cwd = await ctx.workingDirectory.ensure(agent, signal)
-      const snapshot = await ctx.skills.snapshot({ cwd, scope: agent, signal })
-      return skillCatalog(snapshot.skills)
+      const lookup = await skillLookup(ctx, agent, signal)
+      const snapshot = await ctx.skills.snapshot(lookup)
+      return skillCatalog(snapshot.skills, lookup)
     } catch (error) {
       if (signal?.aborted) throw error
       const message = error instanceof Error ? error.message : String(error)
@@ -110,80 +135,82 @@ export function apply(ctx) {
     order: 3000,
     required: true,
     interpolate: false,
-    text: '',
+    text: ({ session }) => session ? catalogs.get(session) ?? '' : '',
   })
 
   ctx.on('system-prompt/assemble', async (assembly, context, next) => {
     if (context.agent && context.session) {
       const text = await discoverSkills(context.agent, context.signal)
+      catalogs.set(context.session, text)
       const existing = assembly.contexts.find(entry => entry.name === 'freehand:skills')
-      if (existing) {
-        existing.text = text
-      } else {
-        assembly.contexts.push({ name: 'freehand:skills', text, interpolate: false })
-      }
+      if (existing) existing.text = text
     }
     return next()
   })
 
-  // Support explicit `/<skill-name>` user gestures and read-only native context metering.
-  ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next) => {
+  // Support explicit `/<skill-name>` user gestures.
+  ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
     const decision = await next()
     if (decision.kind === 'reject' || signal?.aborted) return decision
 
     const injections = []
     const names = invokedSkillNames(messages)
     if (names.length > 0 && typeof ctx.skills.get === 'function') {
-      let cwd
+      let lookup
       try {
-        cwd = await ctx.workingDirectory.ensure(agent, signal)
+        lookup = await skillLookup(ctx, agent, signal)
       } catch (error) {
         if (signal?.aborted) throw error
       }
-      if (cwd !== undefined) {
+      if (lookup !== undefined) {
         for (const skillName of names) {
           if (signal?.aborted) return decision
           let skill
           try {
-            skill = await ctx.skills.get(skillName, { cwd, scope: agent, signal })
+            skill = await ctx.skills.get(skillName, lookup)
           } catch (error) {
             if (signal?.aborted) throw error
             const message = error instanceof Error ? error.message : String(error)
             ctx.logger.warn('Could not load invoked DSH skill "%s" for FreeHand: %s', skillName, message)
             continue
           }
-          if (!skill || skill.invocation?.userInvocable === false) continue
+          if (!skill || !skill.invocation.userInvocable || !usableSkill(skill, lookup)) continue
           injections.push({
             id: randomUUID(),
             role: 'user',
             source: { kind: 'skill-invocation', name: skill.name, form: 'instructions' },
-            content: [{ type: 'text', text: renderInvokedSkill(skill) }],
+            content: [{ type: 'text', text: renderInvokedSkill(skill, lookup) }],
           })
         }
-      }
-    }
-
-    const emptyFirstStep = step === 1 && decision.messages.length === 0 && injections.length === 0
-    const hasMeter = decision.messages.some(m => m?.source?.kind === 'freehand/meter')
-    if (!emptyFirstStep && !hasMeter && agent?.session && typeof ctx.tokenMeter?.contextPressure === 'function') {
-      try {
-        const current = readPressure(ctx.tokenMeter.contextPressure(agent.session))
-        if (current && shouldEmitMeter(step, current, lastMeter.get(agent.session))) {
-          const meterText = formatContextMeter(current)
-          lastMeter.set(agent.session, current)
-          injections.push({
-            id: randomUUID(),
-            role: 'user',
-            source: { kind: 'freehand/meter', form: 'notice', summary: meterText },
-            content: [{ type: 'text', text: meterText }],
-          })
-        }
-      } catch {
-        // Gracefully omit the meter when pressure data is unavailable.
       }
     }
 
     if (injections.length === 0) return decision
     return { ...decision, messages: [...decision.messages, ...injections] }
+  })
+
+  // Request hooks run after the loop decides to spend a model call. A meter must never make an empty step run.
+  ctx.on('agent/request', async ({ agent, turn, step, signal }, next) => {
+    const config = await next()
+    if (signal?.aborted || !ctx.tokenMeter) return config
+    const { session } = agent
+    const previous = lastMeter.get(session)
+    if (previous?.turn === turn && previous.step === step) return config
+    let current
+    try {
+      current = readPressure(ctx.tokenMeter.contextPressure(session))
+    } catch {
+      return config
+    }
+    if (!current || !shouldEmitMeter(step, current, previous)) return config
+    const text = formatContextMeter(current)
+    session.append('user/message', {
+      id: randomUUID(),
+      role: 'user',
+      source: { kind: 'freehand/meter', form: 'notice', summary: text },
+      content: [{ type: 'text', text }],
+    }, { surfaceOp: 'append' })
+    lastMeter.set(session, { ...current, turn, step })
+    return config
   })
 }

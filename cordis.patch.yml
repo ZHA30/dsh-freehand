@@ -25,7 +25,7 @@
               enableRunInBackground: false
               promoteOnTimeout: false
           - id: tool-filter
-            name: dsh-freehand/tools
+            name: '@zha303050/dsh-freehand/tools'
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -33,11 +33,11 @@
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: workspace
-            name: dsh-freehand/workspace
+            name: '@zha303050/dsh-freehand/workspace'
           - id: checkpoint
-            name: dsh-freehand/checkpoint
+            name: '@zha303050/dsh-freehand/checkpoint'
           - id: image
-            name: dsh-freehand/image
+            name: '@zha303050/dsh-freehand/image'
           - id: compaction
             name: cordis:group
             group: true

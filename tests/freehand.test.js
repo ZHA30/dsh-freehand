@@ -118,7 +118,7 @@ function createFakeSession(initialEvents = []) {
 test('manifest exports match cordis.patch.yml plugin entries', async () => {
   const pkg = JSON.parse(readFileSync(resolve(rootDir, 'package.json'), 'utf8'))
   const patchText = readFileSync(resolve(rootDir, pkg.dsh.bundle.patch), 'utf8')
-  const matches = [...patchText.matchAll(/name:\s*dsh-freehand\/([a-z0-9-]+)/g)].map(m => m[1])
+  const matches = [...patchText.matchAll(/name:\s*['"]?@zha303050\/dsh-freehand\/([a-z0-9-]+)['"]?/g)].map(m => m[1])
   assert.deepEqual(matches.sort(), ['checkpoint', 'image', 'tools', 'workspace'])
   assert.equal(pkg.exports['./overflow'], undefined)
   assert.match(patchText, /dsh-compaction-tool-result-pruner/)

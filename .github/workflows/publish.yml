@@ -32,7 +32,7 @@ jobs:
           npm install --ignore-scripts "$RUNNER_TEMP"/*.tgz
           node --input-type=module -e '
             for (const sub of ["tools", "workspace", "checkpoint", "image"]) {
-              const mod = await import(`dsh-freehand/${sub}`)
+              const mod = await import(`@zha303050/dsh-freehand/${sub}`)
               if (typeof mod.apply !== "function") process.exit(1)
             }
           '

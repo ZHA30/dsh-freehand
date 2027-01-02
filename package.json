@@ -1,5 +1,5 @@
 {
-  "name": "dsh-freehand",
+  "name": "@zha303050/dsh-freehand",
   "version": "2027.1.2",
   "type": "module",
   "description": "A Bash-only coding preset with workspace skills and context checkpoints for DeepSeek Harness.",

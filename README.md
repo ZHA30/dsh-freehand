@@ -4,11 +4,10 @@ FreeHand is a Bash-only coding preset for DeepSeek Harness (DSH). Bash execution
 
 ## Install
 
-Requires DSH `0.4.0-rc.1` or newer and a profile with the agent preset registry enabled, such as Web. The host's Node.js requirement also applies (`^24.22.3 || >=26.13.1` for DSH `0.4.0-rc.1`, the tested version). The preset is disabled on Windows.
-Download the `dsh-freehand-*.tgz` asset from [GitHub Releases](https://github.com/ZHA30/dsh-freehand/releases).
+Requires DeepSeek Harness `>=0.4.0-rc.1 <0.5.0-0` and a profile with the agent preset registry enabled, such as Web. The host's Node.js requirement also applies (`^24.22.3 || >=26.13.1`). The preset is disabled on Windows.
 
 ```sh
-dsh plugin --profile <profile> add <package-directory-or-tarball>
+dsh plugin add @zha303050/dsh-freehand
 ```
 
 Restart DSH and select **FreeHand** in a new session. Each Bash call uses a fresh shell and accepts a per-call timeout.

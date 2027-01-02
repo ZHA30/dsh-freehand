@@ -1,0 +1,46 @@
+name: Publish
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install --global npm@11.20.0
+      - name: Check version
+        run: node scripts/check-release-version.mjs "$GITHUB_REF_NAME"
+      - run: npm run check
+      - run: npm test
+      - name: Pack
+        run: npm pack --pack-destination "$RUNNER_TEMP"
+      - name: Verify package installation
+        run: |
+          mkdir "$RUNNER_TEMP/package-check"
+          cd "$RUNNER_TEMP/package-check"
+          npm init --yes > /dev/null
+          npm install --ignore-scripts "$RUNNER_TEMP"/*.tgz
+          node --input-type=module -e '
+            for (const sub of ["tools", "workspace", "checkpoint", "image"]) {
+              const mod = await import(`dsh-freehand/${sub}`)
+              if (typeof mod.apply !== "function") process.exit(1)
+            }
+          '
+      - name: Preserve package
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/*.tgz
+          if-no-files-found: error
+      - name: Publish
+        run: npm publish "$RUNNER_TEMP"/*.tgz --registry https://registry.npmjs.org --access public --tag latest --provenance
